@@ -11,16 +11,144 @@ import serial.tools.list_ports
 # รองรับเฉพาะ SST26VF (firmware ใช้คำสั่ง Global Unlock 0x98 ซึ่งเป็นของ SST26 เท่านั้น)
 # ตรวจรหัส capacity กับ datasheet อีกครั้ง (BF 26 40 ยึดตามที่ firmware ระบุ)
 JEDEC_DB = {
-    "BF 26 40": "Microchip SST26VF080B (1MB / 8Mbit)",
-    "BF 26 41": "Microchip SST26VF016B (2MB / 16Mbit)",
-    "BF 26 42": "Microchip SST26VF032B (4MB / 32Mbit)",
-    "BF 26 43": "Microchip SST26VF064B (8MB / 64Mbit)",
+    "BF 26 18": "Microchip SST26VF080A (1MB / 8Mbit)",
+    "BF 26 40": "Microchip SST26VF 8Mbit (1MB, cap 0x40)",
+    "BF 26 41": "Microchip SST26VF016 (2MB / 16Mbit)",
+    "BF 26 42": "Microchip SST26VF032 (4MB / 32Mbit)",
+    "BF 26 43": "Microchip SST26VF064 (8MB / 64Mbit)",
 }
-CHIP_BY_CAP = {0x40: 0x100000, 0x41: 0x200000, 0x42: 0x400000, 0x43: 0x800000}
+CHIP_BY_CAP = {0x18: 0x100000, 0x40: 0x100000, 0x41: 0x200000, 0x42: 0x400000, 0x43: 0x800000}
 DEFAULT_CHIP_SIZE = 0x200000
 SWEEP_CUSTOM_HEX = "A5"   # ต้องตรงกับ custom_vals[4] ใน firmware (runAllPatternSweep)
 
-IO_READ_CHUNK = 4096     # ขนาดต่อคำสั่ง READ ตอน Dump/Compare (เท่ากับที่ Hex Viewer ใช้อยู่)
+IO_READ_CHUNK = 4096     # ขนาดต่อคำสั่ง READ ตอน Export/Compare/Verify (เท่ากับที่ Hex Viewer ใช้อยู่)
+IO_WRITE_CHUNK = 1024    # ขนาดต่อคำสั่ง WRITE_DATA ตอน Program (firmware รับได้สูงสุด 4096)
+
+# ---- Flash Bitmap: ค่าเลย์เอาต์ของแต่ละโหมด (แก้ที่นี่ที่เดียว) ----
+BITMAP_MODE_SECTOR = "Sector"
+BITMAP_MODE_PAGE = "Page"
+BITMAP_LAYOUTS = {
+    BITMAP_MODE_SECTOR: dict(unit=4096, cols=32, box_w=28, box_h=24, pad_x=3, pad_y=4,
+                             start_x=10, start_y=10, show_text=True),
+    BITMAP_MODE_PAGE:   dict(unit=256,  cols=64, box_w=10, box_h=10, pad_x=1, pad_y=1,
+                             start_x=8,  start_y=8,  show_text=False),
+}
+
+
+# =========================================================================
+# INTEL HEX  (parse / write)
+# =========================================================================
+def parse_intel_hex(text):
+    """ แปลงข้อความ Intel HEX -> list ของ (address, bytearray) เรียงตาม address และรวม segment ที่ติดกันแล้ว
+        รองรับ record: 00 data, 01 EOF, 02 ext segment addr, 04 ext linear addr, 03/05 (start addr) ข้ามไป
+        raise ValueError ถ้าไฟล์ผิดรูปแบบ / checksum ไม่ตรง / ไม่มี EOF / ข้อมูลซ้อนทับกัน """
+    segs = []
+    cur_start = None
+    cur = None
+    upper = 0
+    eof = False
+
+    def flush():
+        if cur is not None and len(cur) > 0:
+            segs.append((cur_start, cur))
+
+    for ln, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        if line[0] != ":":
+            raise ValueError(f"line {ln}: ไม่ขึ้นต้นด้วย ':' (ไม่ใช่ไฟล์ Intel HEX?)")
+        try:
+            b = bytes.fromhex(line[1:])
+        except ValueError:
+            raise ValueError(f"line {ln}: มีตัวอักษรที่ไม่ใช่ hex")
+        if len(b) < 5 or len(b) != b[0] + 5:
+            raise ValueError(f"line {ln}: ความยาว record ไม่ถูกต้อง")
+        if sum(b) & 0xFF:
+            raise ValueError(f"line {ln}: checksum ไม่ตรง")
+
+        n = b[0]
+        off = (b[1] << 8) | b[2]
+        t = b[3]
+        d = b[4:4 + n]
+
+        if t == 0:
+            if n == 0:
+                continue
+            a = upper + off
+            if cur is not None and a == cur_start + len(cur):
+                cur.extend(d)
+            else:
+                flush()
+                cur_start = a
+                cur = bytearray(d)
+        elif t == 1:
+            eof = True
+            break
+        elif t == 2:
+            if n != 2:
+                raise ValueError(f"line {ln}: extended segment record ต้องมี 2 byte")
+            upper = ((d[0] << 8) | d[1]) << 4
+        elif t == 4:
+            if n != 2:
+                raise ValueError(f"line {ln}: extended linear record ต้องมี 2 byte")
+            upper = ((d[0] << 8) | d[1]) << 16
+        elif t in (3, 5):
+            pass  # start address (ไม่เกี่ยวกับ flash)
+        else:
+            raise ValueError(f"line {ln}: record type 0x{t:02X} ไม่รองรับ")
+    flush()
+
+    if not eof:
+        raise ValueError("ไม่พบ EOF record (:00000001FF) — ไฟล์อาจถูกตัดไม่ครบ")
+
+    segs.sort(key=lambda s: s[0])
+    merged = []
+    for a, d in segs:
+        if merged:
+            pa, pd = merged[-1]
+            end = pa + len(pd)
+            if a < end:
+                raise ValueError(f"ข้อมูลซ้อนทับกันที่ 0x{a:06X}")
+            if a == end:
+                pd.extend(d)
+                continue
+        merged.append((a, bytearray(d)))
+    return merged
+
+
+def _ihex_record(rtype, addr16, data):
+    body = bytes([len(data), (addr16 >> 8) & 0xFF, addr16 & 0xFF, rtype]) + bytes(data)
+    cs = (-sum(body)) & 0xFF
+    return ":" + (body + bytes([cs])).hex().upper()
+
+
+class IntelHexWriter:
+    """ เขียน Intel HEX แบบ streaming (record ละ 16 byte, ไม่ข้ามขอบ 64KB, ใส่ ext linear addr ให้เอง) """
+
+    def __init__(self, fobj, skip_ff=False):
+        self.f = fobj
+        self.skip_ff = skip_ff
+        self.upper = None
+
+    def write(self, addr, data):
+        pos = 0
+        n = len(data)
+        while pos < n:
+            a = addr + pos
+            ln = min(16 - (a & 15), n - pos)
+            rec = bytes(data[pos:pos + ln])
+            pos += ln
+            if self.skip_ff and rec.count(0xFF) == len(rec):
+                continue
+            up = a >> 16
+            if up != self.upper:
+                self.f.write(_ihex_record(4, 0, bytes([(up >> 8) & 0xFF, up & 0xFF])) + "\n")
+                self.upper = up
+            self.f.write(_ihex_record(0, a & 0xFFFF, rec) + "\n")
+
+    def finish(self):
+        self.f.write(":00000001FF\n")
 
 
 class FlashProgrammerGUI:
@@ -37,7 +165,7 @@ class FlashProgrammerGUI:
         self.ui_ready = False          # กัน event ตอนสร้าง UI ยังไม่เสร็จ
         self.busy = False              # กันสั่งงานซ้อนระหว่างที่คำสั่งกำลังรัน
         self.closing = False
-        self.job_running = False       # งาน Data I/O ที่ Python คุมเอง (หลายคำสั่งต่อเนื่อง)
+        self.job_running = False       # งาน Import/Export ที่ Python คุมเอง (หลายคำสั่งต่อเนื่อง)
         self.fa_unsaved = False        # มีผล FA ที่ยังไม่ได้ export หรือไม่
 
         # ขนาดชิปปัจจุบัน (ปรับตาม JEDEC ID ตอน Read ID)
@@ -53,7 +181,20 @@ class FlashProgrammerGUI:
         self.failed_page_err_counts = {}  # Page Addr -> Error Count (ใช้เป็น set lookup O(1) ด้วย)
         self.failed_page_samples = {}     # Page Addr -> First Mismatch detail
         self.tested_sectors = set()       # Set of tested sector indices
-        self.selected_bitmap_sector = 0
+        self.tested_pages = set()         # Set of tested page indices (ใช้กับ Bitmap โหมด Page)
+        self.result_partial = False       # ผลทดสอบล่าสุดไม่ครบ (ถูก STOP / timeout / error)
+        self.last_test_time = None        # เวลา (epoch) ของผลทดสอบล่าสุด
+        self.device_name = ""             # ชื่อรุ่นจาก JEDEC ID (ใช้ในหัวภาพ export)
+        self.jedec_id_str = ""
+
+        # Flash Bitmap state: เก็บตำแหน่งที่เลือกเป็น "address" เดียว แล้วคำนวณ sector/page จาก address
+        self.bitmap_mode = BITMAP_MODE_SECTOR
+        self.selected_bitmap_addr = 0
+        self._bm_fail_set = set()         # cache: index (ตามโหมด) ที่เสีย
+        self._bm_tested_set = set()       # cache: index (ตามโหมด) ที่ทดสอบแล้ว
+        self._bm_sector_fail_cnt = {}     # cache: sector -> จำนวน page ที่เสีย
+        self._bm_sel_idx = None           # index ที่ไฮไลต์อยู่ตอนนี้
+        self._bm_mode_rendered = None     # โหมดที่ cache สร้างไว้
 
         # เก็บทั้ง pattern และ "ช่วง address" ที่ verify จริง ใช้ไฮไลต์ใน Hex Viewer
         self.last_verified_pat_type = None
@@ -66,7 +207,8 @@ class FlashProgrammerGUI:
         self.loop_fail_cnt = 0
         self.loop_current_iter = 0
 
-        self.bitmap_rects = {}  # sector_idx -> canvas rect ID
+        self.bitmap_rects = {}  # idx -> canvas rect ID
+        self.bitmap_texts = {}  # idx -> canvas text ID (เฉพาะโหมด Sector)
 
         style = ttk.Style()
         style.theme_use('clam')
@@ -180,7 +322,7 @@ class FlashProgrammerGUI:
         self.setup_tab_loop()
 
         self.tab_io = ttk.Frame(self.notebook)
-        self.notebook.add(self.tab_io, text=" 💾 Data I/O ")
+        self.notebook.add(self.tab_io, text=" 📦 Import / Export ")
         self.setup_tab_io()
 
         self.refresh_ports()
@@ -213,8 +355,7 @@ class FlashProgrammerGUI:
         if "Entire" in self.scope_cb.get():
             self.scope_cb.set(full)
         self.btn_io_full.config(text=f"Full Chip ({self.chip_label})")
-        self.selected_bitmap_sector = 0
-        self.lbl_bitmap_selected.config(text="Selected: Sector 0 (0x000000 - 0x000FFF)")
+        self.selected_bitmap_addr = 0
         self.clear_fa_data()
         self.update_fa_table_data()
         self.render_bitmap_grid()
@@ -228,7 +369,8 @@ class FlashProgrammerGUI:
         self.closing = True
         self.stop_requested = True
         self.loop_running = False
-        if self.busy or self.job_running:
+        self._close_tries = getattr(self, "_close_tries", 0) + 1
+        if (self.busy or self.job_running) and self._close_tries < 25:  # รอสูงสุด ~5 วินาที
             # รอให้คำสั่งที่กำลังรันอยู่จบก่อน แล้วค่อยปิด
             self.root.after(200, self.on_close)
             return
@@ -313,10 +455,19 @@ class FlashProgrammerGUI:
         self.last_verified_range = None
 
     def mark_tested(self, addr, length):
+        """ มาร์กทั้งระดับ sector และ page (Bitmap โหมด Page ต้องใช้ระดับ page จริง) """
         if length <= 0:
             return
-        for s in range(addr // 4096, (addr + length - 1) // 4096 + 1):
-            self.tested_sectors.add(s)
+        last = addr + length - 1
+        self.tested_sectors.update(range(addr // 4096, last // 4096 + 1))
+        self.tested_pages.update(range(addr // 256, last // 256 + 1))
+        self.last_test_time = time.time()
+
+    def mark_all_tested(self):
+        """ ใช้หลังทดสอบทั้งชิป (Sweep / Full-chip verify) """
+        self.tested_sectors.update(range(self.n_sectors))
+        self.tested_pages.update(range(self.n_pages))
+        self.last_test_time = time.time()
 
     def update_lock_ui(self, is_unlocked):
         self.is_unlocked = is_unlocked
@@ -378,8 +529,7 @@ class FlashProgrammerGUI:
         self.clear_verified()
         self.last_verified_custom_hex = "AA"
 
-        self.selected_bitmap_sector = 0
-        self.lbl_bitmap_selected.config(text="Selected: Sector 0 (0x000000 - 0x000FFF)")
+        self.selected_bitmap_addr = 0
         self.render_bitmap_grid()
 
         self.reset_loop_stats()
@@ -408,6 +558,8 @@ class FlashProgrammerGUI:
         self.update_lock_ui(False)
         self.lbl_jedec.config(text="JEDEC ID: -- -- --")
         self.lbl_device.config(text="Device: -- (รอยืนยันชิปใหม่: กด Read JEDEC ID)", foreground="#FF9500")
+        self.device_name = ""
+        self.jedec_id_str = ""
         self.lbl_stat_reg.config(text="SR(0x05): --")
         self.lbl_cfg_reg.config(text="CR(0x35): --")
 
@@ -539,7 +691,7 @@ class FlashProgrammerGUI:
             self.update_target_info_labels()
         elif "Memory Operations" in selected_tab:
             self.sync_target_to_ops_ui()
-        elif "Data I/O" in selected_tab:
+        elif "Import / Export" in selected_tab:
             self.sync_target_to_io_ui()
 
     def sync_target_to_ops_ui(self):
@@ -667,6 +819,9 @@ class FlashProgrammerGUI:
     def update_param_states(self, event=None):
         mode = self.op_mode_cb.get()
         scope = self.scope_cb.get()
+        if "Erase Sector" in mode and "Entire" in scope:
+            self.scope_cb.set("Selected Range")   # Erase Sector ลบทีละ sector เท่านั้น
+            scope = "Selected Range"
         is_full_chip = ("Entire Chip" in scope) or ("Sweep" in mode)
 
         if is_full_chip:
@@ -780,6 +935,8 @@ class FlashProgrammerGUI:
 
         page_addr = addr_val & ~0xFF
         self.tested_sectors.add(addr_val // 4096)
+        self.tested_pages.add(addr_val // 256)
+        self.last_test_time = time.time()
         self.fa_unsaved = True
 
         if page_addr not in self.failed_page_err_counts:
@@ -793,6 +950,9 @@ class FlashProgrammerGUI:
         self.failed_page_err_counts.clear()
         self.failed_page_samples.clear()
         self.tested_sectors.clear()
+        self.tested_pages.clear()
+        self.result_partial = False
+        self.last_test_time = None
         self.fa_unsaved = False
 
     def update_fa_table_data(self):
@@ -883,14 +1043,21 @@ class FlashProgrammerGUI:
             messagebox.showerror("Error", f"Failed to export report: {e}")
 
     # =========================================================================
-    # TAB 3: DEDICATED FLASH BITMAP TAB
+    # TAB 3: DEDICATED FLASH BITMAP TAB  (โหมด Sector / Page)
     # =========================================================================
     def setup_tab_bitmap(self):
-        header_frame = ttk.LabelFrame(self.tab_bitmap, text=" 🗺️ Sector Flash Memory Block Map (4KB / Sector) ")
+        header_frame = ttk.LabelFrame(self.tab_bitmap, text=" 🗺️ Flash Memory Block Map ")
         header_frame.pack(fill="x", padx=10, pady=5)
 
         info_row = ttk.Frame(header_frame)
         info_row.pack(fill="x", padx=5, pady=4)
+
+        ttk.Label(info_row, text="View:", font=("Segoe UI", 9, "bold")).pack(side="left", padx=(2, 2))
+        self.bitmap_mode_cb = ttk.Combobox(info_row, width=18, state="readonly")
+        self.bitmap_mode_cb['values'] = ["Sector (4KB / cell)", "Page (256B / cell)"]
+        self.bitmap_mode_cb.current(0)
+        self.bitmap_mode_cb.pack(side="left", padx=(0, 10))
+        self.bitmap_mode_cb.bind("<<ComboboxSelected>>", self.on_bitmap_mode_changed)
 
         ttk.Label(info_row, text="Legend: ", font=("Segoe UI", 9, "bold")).pack(side="left", padx=2)
 
@@ -909,19 +1076,26 @@ class FlashProgrammerGUI:
         c_untest.create_rectangle(0, 0, 14, 14, fill="#333333", outline="#1A1A1A")
         ttk.Label(info_row, text="Untested / Blank  ").pack(side="left")
 
-        btn_sync_map = ttk.Button(info_row, text="🔄 Refresh Grid Render", command=self.render_bitmap_grid)
+        btn_sync_map = ttk.Button(info_row, text="🔄 Refresh Grid", command=self.render_bitmap_grid)
         btn_sync_map.pack(side="left", padx=10)
 
-        self.lbl_bitmap_selected = ttk.Label(info_row, text="Selected: Sector 0 (0x000000 - 0x000FFF)", font=("Consolas", 9, "bold"), foreground="#007ACC")
-        self.lbl_bitmap_selected.pack(side="right", padx=5)
+        sel_row = ttk.Frame(header_frame)
+        sel_row.pack(fill="x", padx=5, pady=(0, 2))
+        self.lbl_bitmap_selected = ttk.Label(sel_row, text="Selected: -", font=("Consolas", 9, "bold"), foreground="#007ACC")
+        self.lbl_bitmap_selected.pack(side="left", padx=5)
 
-        canvas_frame = ttk.LabelFrame(self.tab_bitmap, text=" Sector Memory Matrix (32 Columns) ")
-        canvas_frame.pack(fill="both", expand=True, padx=10, pady=5)
+        hover_row = ttk.Frame(header_frame)
+        hover_row.pack(fill="x", padx=5, pady=(0, 4))
+        self.lbl_bitmap_hover = ttk.Label(hover_row, text="Hover: -", font=("Consolas", 9), foreground="#666666")
+        self.lbl_bitmap_hover.pack(side="left", padx=5)
 
-        self.bitmap_canvas = tk.Canvas(canvas_frame, bg="#1E1E1E", highlightthickness=0)
+        self.bitmap_canvas_frame = ttk.LabelFrame(self.tab_bitmap, text=" Sector Memory Matrix ")
+        self.bitmap_canvas_frame.pack(fill="both", expand=True, padx=10, pady=5)
 
-        bitmap_scroll_y = ttk.Scrollbar(canvas_frame, orient="vertical", command=self.bitmap_canvas.yview)
-        bitmap_scroll_x = ttk.Scrollbar(canvas_frame, orient="horizontal", command=self.bitmap_canvas.xview)
+        self.bitmap_canvas = tk.Canvas(self.bitmap_canvas_frame, bg="#1E1E1E", highlightthickness=0)
+
+        bitmap_scroll_y = ttk.Scrollbar(self.bitmap_canvas_frame, orient="vertical", command=self.bitmap_canvas.yview)
+        bitmap_scroll_x = ttk.Scrollbar(self.bitmap_canvas_frame, orient="horizontal", command=self.bitmap_canvas.xview)
         self.bitmap_canvas.configure(yscrollcommand=bitmap_scroll_y.set, xscrollcommand=bitmap_scroll_x.set)
 
         bitmap_scroll_y.pack(side="right", fill="y")
@@ -930,104 +1104,498 @@ class FlashProgrammerGUI:
 
         self.bitmap_canvas.bind("<Button-1>", self.on_bitmap_click)
         self.bitmap_canvas.bind("<Double-1>", self.on_bitmap_double_click)
+        self.bitmap_canvas.bind("<Motion>", self.on_bitmap_motion)
+        self.bitmap_canvas.bind("<Leave>", lambda e: self.lbl_bitmap_hover.config(text="Hover: -"))
+        # ล้อเมาส์เลื่อนแนวตั้ง (Windows/macOS = <MouseWheel>, Linux = Button-4/5)
+        self.bitmap_canvas.bind("<MouseWheel>", self.on_bitmap_wheel)
+        self.bitmap_canvas.bind("<Button-4>", lambda e: self.bitmap_canvas.yview_scroll(-3, "units"))
+        self.bitmap_canvas.bind("<Button-5>", lambda e: self.bitmap_canvas.yview_scroll(3, "units"))
 
         bottom_bar = ttk.Frame(self.tab_bitmap)
-        bottom_bar.pack(fill="x", padx=10, pady=5)
+        bottom_bar.pack(fill="x", padx=10, pady=(5, 0))
 
-        btn_inspect_map = ttk.Button(bottom_bar, text="🔍 Inspect Selected Sector in Hex Viewer", command=self.cmd_inspect_bitmap_selection)
-        btn_inspect_map.pack(side="left", padx=4)
+        self.btn_inspect_map = ttk.Button(bottom_bar, text="🔍 Inspect Selected in Hex Viewer", command=self.cmd_inspect_bitmap_selection)
+        self.btn_inspect_map.pack(side="left", padx=4)
 
-        ttk.Label(bottom_bar, text="💡 Tip: Double-click a sector to open Hex Viewer (red = first failing page)", font=("Segoe UI", 8, "italic"), foreground="#666666").pack(side="right", padx=5)
+        self.btn_export_map = ttk.Button(bottom_bar, text="🖼️ Export Image (.png)", command=self.cmd_export_bitmap_image)
+        self.btn_export_map.pack(side="left", padx=4)
+
+        self.bitmap_heatmap_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(bottom_bar, text="Heatmap (severity)", variable=self.bitmap_heatmap_var).pack(side="left", padx=(8, 4))
+
+        ttk.Label(bottom_bar, text="Note / Chip ID:").pack(side="left", padx=(8, 2))
+        self.ent_bitmap_note = ttk.Entry(bottom_bar, width=34)
+        self.ent_bitmap_note.pack(side="left", padx=2)
+
+        tip_bar = ttk.Frame(self.tab_bitmap)
+        tip_bar.pack(fill="x", padx=10, pady=(0, 5))
+        self.lbl_bitmap_tip = ttk.Label(tip_bar, text="", font=("Segoe UI", 8, "italic"), foreground="#666666")
+        self.lbl_bitmap_tip.pack(side="left", padx=5)
 
         self.render_bitmap_grid()
 
+    # ---- layout / mapping helpers -----------------------------------------
+    def bitmap_layout(self):
+        """ ค่าเลย์เอาต์ของโหมดปัจจุบัน (ใช้ทั้งวาดและคลิก) + count/rows/ขนาด canvas """
+        lay = dict(BITMAP_LAYOUTS[self.bitmap_mode])
+        lay["count"] = self.chip_size // lay["unit"]
+        lay["rows"] = -(-lay["count"] // lay["cols"])  # ceil
+        lay["cell_w"] = lay["box_w"] + lay["pad_x"]
+        lay["cell_h"] = lay["box_h"] + lay["pad_y"]
+        lay["total_w"] = lay["start_x"] + lay["cols"] * lay["cell_w"] + 10
+        lay["total_h"] = lay["start_y"] + lay["rows"] * lay["cell_h"] + 10
+        return lay
+
+    def bitmap_cell_xy(self, lay, idx):
+        r, c = divmod(idx, lay["cols"])
+        x1 = lay["start_x"] + c * lay["cell_w"]
+        y1 = lay["start_y"] + r * lay["cell_h"]
+        return x1, y1, x1 + lay["box_w"], y1 + lay["box_h"]
+
+    def bitmap_hit(self, event):
+        """ พิกัดเมาส์ -> index ของช่อง (หรือ None ถ้าอยู่นอกกริด) """
+        lay = self.bitmap_layout()
+        x = self.bitmap_canvas.canvasx(event.x)
+        y = self.bitmap_canvas.canvasy(event.y)
+        c = int((x - lay["start_x"]) // lay["cell_w"])
+        r = int((y - lay["start_y"]) // lay["cell_h"])
+        if 0 <= c < lay["cols"] and 0 <= r < lay["rows"]:
+            idx = r * lay["cols"] + c
+            if idx < lay["count"]:
+                return idx
+        return None
+
+    def _bm_build_caches(self):
+        """ สร้าง set สำหรับค้นหาเร็ว O(1) ตามโหมดปัจจุบัน """
+        unit = BITMAP_LAYOUTS[self.bitmap_mode]["unit"]
+        self._bm_fail_set = set(p // unit for p in self.failed_pages)
+        self._bm_tested_set = self.tested_pages if self.bitmap_mode == BITMAP_MODE_PAGE else self.tested_sectors
+        cnt = {}
+        for p in self.failed_pages:
+            cnt[p // 4096] = cnt.get(p // 4096, 0) + 1
+        self._bm_sector_fail_cnt = cnt
+        self._bm_mode_rendered = self.bitmap_mode
+
+    def bitmap_status(self, idx):
+        if idx in self._bm_fail_set:
+            return "fail"
+        if idx in self._bm_tested_set:
+            return "pass"
+        return "untested"
+
+    @staticmethod
+    def bitmap_status_text(status):
+        return {"fail": "🔴 FAILED", "pass": "🟢 PASSED", "untested": "⬜ UNTESTED"}[status]
+
+    @staticmethod
+    def _bm_colors(status, selected):
+        if status == "fail":
+            fill, outline = "#FF3B30", "#B30000"
+        elif status == "pass":
+            fill, outline = "#34C759", "#1D8339"
+        else:
+            fill, outline = "#333333", "#555555"
+        if selected:
+            outline = "#FFCC00"
+        return fill, outline, (2 if selected else 1)
+
+    def _bm_apply_style(self, idx, selected):
+        """ เปลี่ยนสไตล์ของช่องเดียวด้วย itemconfig (ไม่วาดใหม่ทั้งหมด) """
+        rid = self.bitmap_rects.get(idx)
+        if rid is None:
+            return
+        status = self.bitmap_status(idx)
+        fill, outline, width = self._bm_colors(status, selected)
+        self.bitmap_canvas.itemconfig(rid, fill=fill, outline=outline, width=width)
+        tid = self.bitmap_texts.get(idx)
+        if tid is not None:
+            lit = status != "untested" or selected
+            self.bitmap_canvas.itemconfig(tid, fill="#FFFFFF" if lit else "#888888")
+
     def render_bitmap_grid(self):
+        lay = self.bitmap_layout()
+        self._bm_build_caches()
         self.bitmap_canvas.delete("all")
         self.bitmap_rects.clear()
+        self.bitmap_texts.clear()
 
-        cols = 32
-        rows = self.n_sectors // cols
-        box_w, box_h = 28, 24
-        pad_x, pad_y = 3, 4
-        start_x, start_y = 10, 10
+        unit = lay["unit"]
+        self.selected_bitmap_addr = max(0, min(self.selected_bitmap_addr, self.chip_size - 1)) & ~(unit - 1)
+        sel_idx = self.selected_bitmap_addr // unit
+        self._bm_sel_idx = sel_idx
+        show_text = lay["show_text"]
 
-        impacted_sectors = set(p // 4096 for p in self.failed_pages)
+        for idx in range(lay["count"]):
+            x1, y1, x2, y2 = self.bitmap_cell_xy(lay, idx)
+            selected = (idx == sel_idx)
+            status = self.bitmap_status(idx)
+            fill, outline, width = self._bm_colors(status, selected)
+            self.bitmap_rects[idx] = self.bitmap_canvas.create_rectangle(
+                x1, y1, x2, y2, fill=fill, outline=outline, width=width)
+            if show_text:
+                lit = status != "untested" or selected
+                self.bitmap_texts[idx] = self.bitmap_canvas.create_text(
+                    x1 + lay["box_w"] // 2, y1 + lay["box_h"] // 2, text=str(idx),
+                    fill="#FFFFFF" if lit else "#888888", font=("Consolas", 7, "bold"))
 
-        for sec in range(self.n_sectors):
-            r = sec // cols
-            c = sec % cols
+        self.bitmap_canvas.config(scrollregion=(0, 0, lay["total_w"], lay["total_h"]))
 
-            x1 = start_x + c * (box_w + pad_x)
-            y1 = start_y + r * (box_h + pad_y)
-            x2 = x1 + box_w
-            y2 = y1 + box_h
+        if self.bitmap_mode == BITMAP_MODE_PAGE:
+            title = f" Page Memory Matrix ({lay['cols']} Columns, 256B / cell, {lay['count']:,} pages) "
+            tip = "💡 คลิก = เลือก page | ดับเบิลคลิก = เปิด Hex Viewer ที่ page นั้น | ล้อเมาส์ = เลื่อน"
+        else:
+            title = f" Sector Memory Matrix ({lay['cols']} Columns, 4KB / cell, {lay['count']:,} sectors) "
+            tip = "💡 ดับเบิลคลิก sector เพื่อเปิด Hex Viewer (แดง = ไปที่ page แรกที่เสีย)"
+        self.bitmap_canvas_frame.config(text=title)
+        self.lbl_bitmap_tip.config(text=tip)
+        self.update_bitmap_selected_label()
 
-            if sec in impacted_sectors:
-                fill_color, outline_color = "#FF3B30", "#B30000"
-            elif sec in self.tested_sectors:
-                fill_color, outline_color = "#34C759", "#1D8339"
-            else:
-                fill_color, outline_color = "#333333", "#555555"
+    # ---- label / selection -------------------------------------------------
+    def bitmap_describe(self, idx):
+        """ ข้อความอธิบายช่อง idx ตามโหมดปัจจุบัน """
+        unit = BITMAP_LAYOUTS[self.bitmap_mode]["unit"]
+        start = idx * unit
+        end = start + unit - 1
+        status = self.bitmap_status(idx)
+        st = self.bitmap_status_text(status)
+        if self.bitmap_mode == BITMAP_MODE_PAGE:
+            sec = start // 4096
+            extra = ""
+            if status == "fail":
+                extra = f" | {self.failed_page_err_counts.get(start, 0)} B mismatch"
+            return f"Page {idx} (Sector {sec}) 0x{start:06X} - 0x{end:06X} | {st}{extra}"
+        extra = ""
+        if status == "fail":
+            extra = f" ({self._bm_sector_fail_cnt.get(idx, 0)}/16 pages failed)"
+        return f"Sector {idx} 0x{start:06X} - 0x{end:06X} | {st}{extra}"
 
-            if sec == self.selected_bitmap_sector:
-                outline_color = "#FFCC00"
+    def update_bitmap_selected_label(self):
+        unit = BITMAP_LAYOUTS[self.bitmap_mode]["unit"]
+        idx = self.selected_bitmap_addr // unit
+        self.lbl_bitmap_selected.config(text="Selected: " + self.bitmap_describe(idx))
 
-            rect_id = self.bitmap_canvas.create_rectangle(x1, y1, x2, y2, fill=fill_color, outline=outline_color, width=2 if sec == self.selected_bitmap_sector else 1)
-
-            text_color = "#FFFFFF" if sec in impacted_sectors or sec in self.tested_sectors or sec == self.selected_bitmap_sector else "#888888"
-            self.bitmap_canvas.create_text(x1 + box_w // 2, y1 + box_h // 2, text=str(sec), fill=text_color, font=("Consolas", 7, "bold"))
-
-            self.bitmap_rects[sec] = rect_id
-
-        total_w = start_x + cols * (box_w + pad_x) + 10
-        total_h = start_y + rows * (box_h + pad_y) + 10
-        self.bitmap_canvas.config(scrollregion=(0, 0, total_w, total_h))
+    def select_bitmap_index(self, idx):
+        """ เลือกช่อง: อัปเดตแค่ช่องเก่า/ใหม่ด้วย itemconfig แล้วตั้ง target กลาง """
+        unit = BITMAP_LAYOUTS[self.bitmap_mode]["unit"]
+        old = self._bm_sel_idx
+        self._bm_sel_idx = idx
+        self.selected_bitmap_addr = idx * unit
+        if old is not None and old != idx:
+            self._bm_apply_style(old, False)
+        self._bm_apply_style(idx, True)
+        self.set_active_target(self.selected_bitmap_addr, unit)
+        self.update_bitmap_selected_label()
 
     def on_bitmap_click(self, event):
-        cols = 32
-        rows = self.n_sectors // cols
-        box_w, box_h = 28, 24
-        pad_x, pad_y = 3, 4
-        start_x, start_y = 10, 10
-
-        click_x = self.bitmap_canvas.canvasx(event.x)
-        click_y = self.bitmap_canvas.canvasy(event.y)
-
-        c = int((click_x - start_x) // (box_w + pad_x))
-        r = int((click_y - start_y) // (box_h + pad_y))
-
-        if 0 <= c < cols and 0 <= r < rows:
-            sec = r * cols + c
-            if 0 <= sec < self.n_sectors:
-                self.selected_bitmap_sector = sec
-                start_addr = sec * 4096
-                self.set_active_target(start_addr, 4096)
-
-                end_addr = start_addr + 4095
-                impacted_sectors = set(p // 4096 for p in self.failed_pages)
-
-                if sec in impacted_sectors:
-                    st_str = "🔴 FAILED"
-                elif sec in self.tested_sectors:
-                    st_str = "🟢 PASSED"
-                else:
-                    st_str = "⬜ UNTESTED"
-
-                self.lbl_bitmap_selected.config(text=f"Sector {sec} (0x{start_addr:06X} - 0x{end_addr:06X}) | Status: {st_str}")
-                self.render_bitmap_grid()
+        idx = self.bitmap_hit(event)
+        if idx is not None:
+            self.select_bitmap_index(idx)
 
     def on_bitmap_double_click(self, event):
         self.on_bitmap_click(event)
         self.cmd_inspect_bitmap_selection()
 
+    def on_bitmap_motion(self, event):
+        idx = self.bitmap_hit(event)
+        if idx is None:
+            self.lbl_bitmap_hover.config(text="Hover: -")
+        else:
+            self.lbl_bitmap_hover.config(text="Hover: " + self.bitmap_describe(idx))
+
+    def on_bitmap_wheel(self, event):
+        step = -1 if event.delta > 0 else 1
+        self.bitmap_canvas.yview_scroll(step * 3, "units")
+
+    def on_bitmap_mode_changed(self, event=None):
+        new_mode = BITMAP_MODE_PAGE if self.bitmap_mode_cb.current() == 1 else BITMAP_MODE_SECTOR
+        if new_mode == self.bitmap_mode:
+            return
+        # คงตำแหน่งที่เลือกอยู่ (address เดียว) แล้วปัดลงตามหน่วยของโหมดใหม่
+        self.bitmap_mode = new_mode
+        self.render_bitmap_grid()
+        self.set_active_target(self.selected_bitmap_addr, BITMAP_LAYOUTS[new_mode]["unit"])
+        self.bitmap_scroll_to_selected()
+
+    def bitmap_scroll_to_selected(self):
+        lay = self.bitmap_layout()
+        idx = self.selected_bitmap_addr // lay["unit"]
+        y = self.bitmap_cell_xy(lay, idx)[1]
+        self.root.update_idletasks()
+        self.bitmap_canvas.yview_moveto(max(0.0, (y - 60) / float(lay["total_h"])))
+
     def cmd_inspect_bitmap_selection(self):
         if not self.check_jedec_requirement():
             return
-        sec = self.selected_bitmap_sector
-        # sector สีแดง -> ไปที่ page แรกที่เสียใน sector นั้น / sector อื่น -> page แรกของ sector
+        addr = self.selected_bitmap_addr
+        if self.bitmap_mode == BITMAP_MODE_PAGE:
+            self.goto_hex_viewer(addr & ~0xFF, 256)
+            return
+        # โหมด Sector: sector สีแดง -> page แรกที่เสียใน sector นั้น / อื่นๆ -> page แรกของ sector
+        sec = addr // 4096
         fails = sorted(p for p in self.failed_pages if p // 4096 == sec)
-        addr = fails[0] if fails else sec * 4096
-        self.goto_hex_viewer(addr, 256)
+        target = fails[0] if fails else sec * 4096
+        self.goto_hex_viewer(target, 256)
+
+    # =========================================================================
+    # EXPORT FLASH BITMAP AS PNG IMAGE  (วาดใหม่ด้วย Pillow จากข้อมูลโดยตรง ไม่จับภาพ Canvas)
+    # -------------------------------------------------------------------------
+    # - Pillow ถูก import แบบ lazy เฉพาะตอนกดปุ่ม (ไม่ติดตั้งก็เปิดโปรแกรมได้)
+    # - ข้อความในภาพเป็นภาษาอังกฤษ (ฟอนต์ที่หาได้ทั่วไปไม่รองรับภาษาไทย)
+    # - ถ่ายสำเนาข้อมูล (snapshot) ก่อนวาด กันข้อมูลเปลี่ยนระหว่าง export
+    # =========================================================================
+    @staticmethod
+    def _export_font(size, bold=False):
+        from PIL import ImageFont
+        if bold:
+            names = ["consolab.ttf", "DejaVuSansMono-Bold.ttf", "arialbd.ttf"]
+        else:
+            names = ["consola.ttf", "DejaVuSansMono.ttf", "arial.ttf"]
+        for n in names:
+            try:
+                return ImageFont.truetype(n, size)
+            except OSError:
+                continue
+        try:
+            return ImageFont.load_default(size)   # Pillow >= 10.1
+        except TypeError:
+            return ImageFont.load_default()
+
+    @staticmethod
+    def _text_w(draw, text, font):
+        try:
+            return int(draw.textlength(text, font=font))
+        except Exception:
+            return len(text) * 7
+
+    @staticmethod
+    def _heat_color(ratio):
+        """ ไล่สีจากส้มอ่อน (เสียน้อย) -> แดงเข้ม (เสียมาก) """
+        ratio = max(0.0, min(1.0, ratio))
+        lo, hi = (255, 170, 130), (120, 0, 0)
+        return tuple(int(lo[i] + (hi[i] - lo[i]) * ratio) for i in range(3))
+
+    def snapshot_bitmap_for_export(self):
+        return dict(
+            mode=self.bitmap_mode,
+            chip_size=self.chip_size,
+            failed_pages=list(self.failed_pages),
+            err_counts=dict(self.failed_page_err_counts),
+            tested_sectors=set(self.tested_sectors),
+            tested_pages=set(self.tested_pages),
+            device=self.device_name or "(JEDEC ID not read)",
+            jedec=self.jedec_id_str or "-- -- --",
+            partial=self.result_partial,
+            last_test=self.last_test_time,
+            note=self.ent_bitmap_note.get().strip(),
+            heatmap=bool(self.bitmap_heatmap_var.get()),
+            exported=time.time(),
+        )
+
+    def build_bitmap_image(self, snap):
+        """ คืน (PIL.Image, stats dict) """
+        from PIL import Image, ImageDraw
+
+        page_mode = (snap["mode"] == BITMAP_MODE_PAGE)
+        unit = 256 if page_mode else 4096
+        chip = snap["chip_size"]
+        count = chip // unit
+        if page_mode:
+            cols, box, gap, group, group_gap = 64, 10, 2, 16, 4   # 16 คอลัมน์ = 1 sector -> เว้นช่องคั่น sector
+        else:
+            cols, box, gap, group, group_gap = 32, 22, 3, 32, 0
+        cell = box + gap
+        rows = -(-count // cols)
+        label_every = 4 if page_mode else 1
+
+        # ---- สถิติ / ความรุนแรงต่อช่อง ----
+        failed = snap["failed_pages"]
+        errs = snap["err_counts"]
+        fail_sector_pages = {}
+        for p in failed:
+            fail_sector_pages[p // 4096] = fail_sector_pages.get(p // 4096, 0) + 1
+        mismatch_total = sum(errs.values())
+        defect_rate = mismatch_total / float(chip) * 100.0
+        if page_mode:
+            severity = {p // 256: errs.get(p, 0) / 256.0 for p in failed}
+            tested = snap["tested_pages"]
+        else:
+            severity = {s: n / 16.0 for s, n in fail_sector_pages.items()}
+            tested = snap["tested_sectors"]
+        coverage = len(tested) * 100.0 / count if count else 0.0
+        stats = dict(failed_pages=len(failed), impacted_sectors=len(fail_sector_pages),
+                     mismatch_bytes=mismatch_total, defect_rate=defect_rate, coverage=coverage)
+
+        def fmt_t(t):
+            return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)) if t else "n/a"
+
+        mode_txt = "Page view (256 B / cell)" if page_mode else "Sector view (4 KB / cell)"
+        ink, red, green, orange = "#222222", "#C0261C", "#1D8339", "#C25E00"
+        lines = [
+            (f"Device: {snap['device']}    JEDEC ID: {snap['jedec']}", ink),
+            (f"Chip size: {chip // 0x100000} MB    View: {mode_txt}    Exported: {fmt_t(snap['exported'])}", ink),
+            (f"Last test: {fmt_t(snap['last_test'])}    Coverage: {coverage:.1f}% of cells tested", ink),
+            (f"Failed pages: {len(failed):,} / {chip // 256:,}    Impacted sectors: {len(fail_sector_pages):,} / {chip // 4096:,}",
+             red if failed else green),
+            (f"Mismatch bytes: {mismatch_total:,}    Defect rate: {defect_rate:.4f} %", red if failed else green),
+        ]
+        if snap["partial"]:
+            lines.append(("RESULT: PARTIAL - test was aborted / incomplete, data may not cover the whole chip", orange))
+        note = snap["note"]
+        if note:
+            if len(note) > 90:
+                note = note[:87] + "..."
+            lines.append((f"Note: {note}", ink))
+
+        # ---- ขนาดภาพ ----
+        pad = 16
+        margin_left = 100
+        grid_w = cols * cell + ((cols - 1) // group) * group_gap
+        W = max(margin_left + grid_w + 24, 860)
+        title_h, line_h, legend_h, foot_h = 34, 20, 52, 30
+        head_h = pad + title_h + line_h * len(lines) + 8
+        grid_top = head_h + legend_h
+        H = grid_top + rows * cell + 6 + foot_h
+
+        img = Image.new("RGB", (W, H), "white")
+        d = ImageDraw.Draw(img)
+        f_title = self._export_font(20, True)
+        f_text = self._export_font(13)
+        f_small = self._export_font(11)
+        f_lab = self._export_font(10 if page_mode else 11)
+
+        d.text((pad, pad), f"SST26VF Flash Bitmap - {'Page' if page_mode else 'Sector'} view", fill="#111111", font=f_title)
+        y = pad + title_h
+        for text, color in lines:
+            d.text((pad, y), text, fill=color, font=f_text)
+            y += line_h
+
+        # ---- Legend ----
+        C_PASS, C_FAIL, C_UNTEST = "#34C759", "#FF3B30", "#8E8E93"
+
+        def mark_x(x1, y1, x2, y2):
+            m = 2
+            d.line((x1 + m, y1 + m, x2 - m, y2 - m), fill="white", width=1)
+            d.line((x1 + m, y2 - m, x2 - m, y1 + m), fill="white", width=1)
+
+        ly = head_h + 2
+        x = pad
+        d.rectangle((x, ly, x + 14, ly + 14), fill=C_PASS)
+        d.text((x + 20, ly), "Pass (tested, no mismatch)", fill=ink, font=f_small)
+        x += 20 + self._text_w(d, "Pass (tested, no mismatch)", f_small) + 24
+        d.rectangle((x, ly, x + 14, ly + 14), fill=C_FAIL, outline="#7A0000")
+        mark_x(x, ly, x + 14, ly + 14)
+        d.text((x + 20, ly), "Fail (X mark)", fill=ink, font=f_small)
+        x += 20 + self._text_w(d, "Fail (X mark)", f_small) + 24
+        d.rectangle((x, ly, x + 14, ly + 14), fill=C_UNTEST)
+        d.text((x + 20, ly), "Untested (NOT verified as pass)", fill=ink, font=f_small)
+
+        ly2 = ly + 22
+        if snap["heatmap"]:
+            for i in range(90):
+                d.line((pad + i, ly2, pad + i, ly2 + 12), fill=self._heat_color(i / 89.0))
+            what = "mismatch bytes per page (1-256)" if page_mode else "failing pages per sector (1-16)"
+            d.text((pad + 100, ly2), f"Heatmap: light = few, dark = many  ({what})", fill=ink, font=f_small)
+        else:
+            d.text((pad, ly2), "Fail cells use a single red; tick 'Heatmap' to colour by severity.", fill="#666666", font=f_small)
+
+        # ---- Grid ----
+        gx0 = margin_left
+        gy0 = grid_top
+        for idx in range(count):
+            r, c = divmod(idx, cols)
+            x1 = gx0 + c * cell + (c // group) * group_gap
+            y1 = gy0 + r * cell
+            x2, y2 = x1 + box - 1, y1 + box - 1
+            if idx in severity:
+                fill = self._heat_color(severity[idx]) if snap["heatmap"] else C_FAIL
+                d.rectangle((x1, y1, x2, y2), fill=fill, outline="#7A0000")
+                mark_x(x1, y1, x2, y2)
+            elif idx in tested:
+                d.rectangle((x1, y1, x2, y2), fill=C_PASS)
+            else:
+                d.rectangle((x1, y1, x2, y2), fill=C_UNTEST)
+
+        # ---- ป้าย address ต้นแถว ----
+        for r in range(0, rows, label_every):
+            d.text((10, gy0 + r * cell - (1 if page_mode else 0)), f"0x{r * cols * unit:06X}", fill="#444444", font=f_lab)
+
+        # ---- Footer ----
+        foot = "Generated by SST26VF Tester & FA Programmer"
+        if page_mode:
+            foot += "  |  gaps between column groups = sector boundaries (16 pages); row label = start address of the row"
+        else:
+            foot += "  |  row label = start address of the row (32 sectors per row)"
+        d.text((pad, H - foot_h + 8), foot, fill="#666666", font=f_small)
+        return img, stats
+
+    def cmd_export_bitmap_image(self):
+        if not self.ensure_idle():
+            return
+        try:
+            from PIL import PngImagePlugin
+        except ImportError:
+            messagebox.showerror("Pillow not installed",
+                                 "ต้องติดตั้ง Pillow ก่อนจึงจะ Export รูปได้:\n\n    pip install pillow\n\nแล้วเปิดโปรแกรมใหม่ครับ")
+            return
+
+        if not self.tested_sectors and not self.failed_pages:
+            if not messagebox.askyesno(
+                    "No test data",
+                    "ยังไม่มีผลการทดสอบ ภาพที่ได้จะเป็นสีเทา (Untested) ทั้งภาพ\nต้องการ Export ต่อหรือไม่?",
+                    default="no"):
+                return
+
+        snap = self.snapshot_bitmap_for_export()   # ถ่ายสำเนาข้อมูลก่อนวาด
+        mode_tag = "page" if snap["mode"] == BITMAP_MODE_PAGE else "sector"
+        id_tag = snap["jedec"].replace(" ", "")
+        if "-" in id_tag:
+            id_tag = "chip"
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        path = filedialog.asksaveasfilename(
+            defaultextension=".png",
+            initialfile=f"bitmap_{id_tag}_{mode_tag}_{ts}.png",
+            filetypes=[("PNG image", "*.png"), ("All Files", "*.*")],
+            title="Export Flash Bitmap as Image")
+        if not path:
+            return
+
+        tmp = path + ".part"   # เขียนไฟล์ชั่วคราวก่อน กันได้ไฟล์ครึ่งๆ กลางๆ
+        self.update_phase_status("[ Exporting image... ]")
+        try:
+            img, st = self.build_bitmap_image(snap)
+            meta = PngImagePlugin.PngInfo()
+            for k, v in (
+                ("Title", f"SST26VF Flash Bitmap ({mode_tag})"),
+                ("Software", "SST26VF Tester & FA Programmer"),
+                ("Device", snap["device"]),
+                ("JEDEC_ID", snap["jedec"]),
+                ("ChipSizeMB", snap["chip_size"] // 0x100000),
+                ("View", mode_tag),
+                ("FailedPages", st["failed_pages"]),
+                ("ImpactedSectors", st["impacted_sectors"]),
+                ("MismatchBytes", st["mismatch_bytes"]),
+                ("DefectRatePct", f"{st['defect_rate']:.4f}"),
+                ("CoveragePct", f"{st['coverage']:.1f}"),
+                ("Partial", "yes" if snap["partial"] else "no"),
+                ("Exported", time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(snap["exported"]))),
+                ("Note", snap["note"]),
+            ):
+                try:
+                    meta.add_text(k, str(v))
+                except Exception:
+                    pass
+            img.save(tmp, format="PNG", pnginfo=meta)
+            os.replace(tmp, path)
+            self.ops_log(f"[SYSTEM] 🖼️ Bitmap image exported: {path} ({img.width}x{img.height}px, {mode_tag} view)")
+            messagebox.showinfo("Export complete", f"บันทึกรูปแล้ว:\n{path}\n\nขนาด {img.width} x {img.height} px")
+        except Exception as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            messagebox.showerror("Export failed", f"Export รูปไม่สำเร็จ: {e}")
+        finally:
+            self.update_phase_status("[ State: IDLE ]")
 
     # =========================================================================
     # TAB 4: DEDICATED HEX VIEWER
@@ -1647,22 +2215,43 @@ class FlashProgrammerGUI:
                         self.notebook.select(self.tab_fa)
 
     # =========================================================================
-    # TAB 6: DATA I/O  (Dump / Compare / Blank Check)
+    # TAB 6: IMPORT / EXPORT  (Intel HEX: Program / Compare / Export)
     # -------------------------------------------------------------------------
-    # ใช้เฉพาะคำสั่งที่ firmware มีอยู่แล้ว:
+    # คำสั่ง firmware ที่ใช้:
+    #   ERASE:0xADDR                   -> ERASE:OK:0xADDR
+    #   WRITE_DATA:0xADDR:<HEX>        -> WRITE_DATA:OK
     #   READ:0xADDR:LEN                -> DATA:<hex bytes>
-    #   VERIFY / VERIFY_FULL_PAT       -> VERIFY:OK|VERIFY:FAIL:
     # =========================================================================
     def setup_tab_io(self):
-        file_frame = ttk.LabelFrame(self.tab_io, text=" 📁 Binary File (.bin) ")
+        file_frame = ttk.LabelFrame(self.tab_io, text=" 📁 Intel HEX File (.hex) ")
         file_frame.pack(fill="x", padx=10, pady=5)
-        self.ent_io_file = ttk.Entry(file_frame, width=95)
+        self.ent_io_file = ttk.Entry(file_frame, width=84)
         self.ent_io_file.pack(side="left", padx=6, pady=6)
         ttk.Button(file_frame, text="Browse...", command=self.cmd_io_browse).pack(side="left", padx=4, pady=6)
+        ttk.Button(file_frame, text="🔎 Check File", command=self.cmd_io_load).pack(side="left", padx=4, pady=6)
 
-        rng_frame = ttk.LabelFrame(self.tab_io, text=" 🎯 Range ")
-        rng_frame.pack(fill="x", padx=10, pady=5)
-        r1 = ttk.Frame(rng_frame)
+        imp_frame = ttk.LabelFrame(self.tab_io, text=" 📥 Import: File → Chip  /  ⚖️ Compare ")
+        imp_frame.pack(fill="x", padx=10, pady=5)
+        i1 = ttk.Frame(imp_frame)
+        i1.pack(fill="x", padx=6, pady=(6, 2))
+
+        self.var_io_erase = tk.BooleanVar(value=True)
+        self.var_io_verify = tk.BooleanVar(value=True)
+        ttk.Checkbutton(i1, text="Erase affected sectors first", variable=self.var_io_erase).pack(side="left", padx=6)
+        ttk.Checkbutton(i1, text="Verify after programming", variable=self.var_io_verify).pack(side="left", padx=6)
+
+        i2 = ttk.Frame(imp_frame)
+        i2.pack(fill="x", padx=6, pady=(2, 4))
+        ttk.Button(i2, text="⚡ Program File → Chip", command=self.cmd_io_program).pack(side="left", padx=4)
+        ttk.Button(i2, text="⚖️ Compare File vs Chip", command=self.cmd_io_compare).pack(side="left", padx=4)
+
+        ttk.Label(imp_frame,
+                  text="💡 Program / Compare ใช้ address ตามที่ระบุในไฟล์ .hex  |  Erase ลบทั้ง sector (4KB) ที่ไฟล์ครอบคลุม",
+                  font=("Segoe UI", 8, "italic"), foreground="#666666").pack(anchor="w", padx=10, pady=(0, 4))
+
+        exp_frame = ttk.LabelFrame(self.tab_io, text=" 📤 Export: Chip → .hex ")
+        exp_frame.pack(fill="x", padx=10, pady=5)
+        r1 = ttk.Frame(exp_frame)
         r1.pack(fill="x", padx=6, pady=4)
 
         ttk.Label(r1, text="Address (Hex):").pack(side="left", padx=4)
@@ -1683,22 +2272,14 @@ class FlashProgrammerGUI:
         self.lbl_io_sec_page = ttk.Label(r1, text="Sector: 0 (0-511)  |  Page: 0 (0-8191)", font=("Consolas", 9, "bold"), foreground="#007ACC")
         self.lbl_io_sec_page.pack(side="left", padx=10)
 
-        ttk.Label(rng_frame,
-                  text="💡 Dump / Blank Check ใช้ Address + Length  |  Compare ใช้ Address + ขนาดไฟล์ (ไม่ใช้ Length)",
-                  font=("Segoe UI", 8, "italic"), foreground="#666666").pack(anchor="w", padx=10, pady=(0, 4))
+        r2 = ttk.Frame(exp_frame)
+        r2.pack(fill="x", padx=6, pady=(2, 6))
+        ttk.Button(r2, text="📤 Export Chip → .hex", command=self.cmd_io_export).pack(side="left", padx=4)
+        self.var_io_skipff = tk.BooleanVar(value=False)
+        ttk.Checkbutton(r2, text="Skip all-0xFF records (smaller file)", variable=self.var_io_skipff).pack(side="left", padx=10)
+        ttk.Button(r2, text="🧹 Clear Log", command=self.cmd_io_clear_log).pack(side="right", padx=4)
 
-        act_frame = ttk.LabelFrame(self.tab_io, text=" 🚀 Data Operations ")
-        act_frame.pack(fill="x", padx=10, pady=5)
-        a1 = ttk.Frame(act_frame)
-        a1.pack(fill="x", padx=6, pady=6)
-
-        ttk.Button(a1, text="📤 Dump Chip → .bin", command=self.cmd_io_dump).pack(side="left", padx=4)
-        ttk.Button(a1, text="⚖️ Compare File vs Chip", command=self.cmd_io_compare).pack(side="left", padx=4)
-        ttk.Button(a1, text="🧼 Blank Check", command=self.cmd_io_blank_check).pack(side="left", padx=4)
-
-        ttk.Button(a1, text="🧹 Clear Log", command=self.cmd_io_clear_log).pack(side="right", padx=4)
-
-        log_frame = ttk.LabelFrame(self.tab_io, text=" 📜 Data I/O Log ")
+        log_frame = ttk.LabelFrame(self.tab_io, text=" 📜 Import / Export Log ")
         log_frame.pack(fill="both", expand=True, padx=10, pady=5)
         self.txt_io_log = scrolledtext.ScrolledText(log_frame, font=("Consolas", 9), state="disabled")
         self.txt_io_log.pack(fill="both", expand=True, padx=5, pady=5)
@@ -1722,11 +2303,12 @@ class FlashProgrammerGUI:
 
     def cmd_io_browse(self):
         path = filedialog.askopenfilename(
-            title="Select binary file",
-            filetypes=[("Binary", "*.bin *.rom *.img"), ("All Files", "*.*")])
+            title="Select Intel HEX file",
+            filetypes=[("Intel HEX", "*.hex *.ihex *.ihx"), ("All Files", "*.*")])
         if path:
             self.ent_io_file.delete(0, tk.END)
             self.ent_io_file.insert(0, path)
+            self.cmd_io_load()
 
     def sync_target_to_io_ui(self):
         self.ent_io_addr.delete(0, tk.END)
@@ -1750,6 +2332,55 @@ class FlashProgrammerGUI:
     def cmd_io_full_chip(self):
         self.set_active_target(0, self.chip_size)
         self.sync_target_to_io_ui()
+
+    # ---- Intel HEX file loading -------------------------------------------
+    def load_hex_file(self, path, check_range=True):
+        """ อ่านไฟล์ .hex -> list ของ (addr, bytearray) หรือ None ถ้าผิดพลาด (แจ้งผู้ใช้แล้ว) """
+        if not path:
+            messagebox.showerror("Error", "กรุณาเลือกไฟล์ .hex ก่อน")
+            return None
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+                text = f.read()
+        except OSError as e:
+            messagebox.showerror("Error", f"อ่านไฟล์ไม่ได้: {e}")
+            return None
+        try:
+            segs = parse_intel_hex(text)
+        except ValueError as e:
+            self.io_log(f"❌ HEX parse error: {e}")
+            messagebox.showerror("Intel HEX Error", str(e))
+            return None
+        if not segs:
+            messagebox.showerror("Error", "ไฟล์นี้ไม่มีข้อมูล (ไม่มี data record)")
+            return None
+        hi = segs[-1][0] + len(segs[-1][1])
+        if check_range and hi > self.chip_size:
+            messagebox.showerror("Error", f"ไฟล์มีข้อมูลถึง 0x{hi - 1:06X} เกินขนาด chip ({self.chip_label})")
+            return None
+        return segs
+
+    def io_describe_segments(self, segs):
+        total = sum(len(d) for _, d in segs)
+        last_a, last_d = segs[-1]
+        self.io_log(f"   {len(segs)} segment(s) | {total:,} bytes | 0x{segs[0][0]:06X} - 0x{last_a + len(last_d) - 1:06X}")
+        for a, d in segs[:8]:
+            self.io_log(f"   • 0x{a:06X} - 0x{a + len(d) - 1:06X} ({len(d):,} B)")
+        if len(segs) > 8:
+            self.io_log(f"   ... (+{len(segs) - 8} more segments)")
+
+    def cmd_io_load(self):
+        """ ตรวจไฟล์ (parse + checksum) แล้วสรุปให้ดู ไม่ยุ่งกับชิป """
+        path = self.ent_io_file.get().strip()
+        segs = self.load_hex_file(path, check_range=False)
+        if not segs:
+            return
+        self.io_log("=" * 42)
+        self.io_log(f"🔎 {os.path.basename(path)} — checksum OK")
+        self.io_describe_segments(segs)
+        hi = segs[-1][0] + len(segs[-1][1])
+        if hi > self.chip_size:
+            self.io_log(f"⚠️ ไฟล์มีข้อมูลถึง 0x{hi - 1:06X} เกินขนาด chip ปัจจุบัน ({self.chip_label}) — ยังไม่ได้ Read JEDEC ID หรือไฟล์ใหญ่เกินชิป")
 
     # ---- job control -------------------------------------------------------
     def io_begin(self):
@@ -1778,6 +2409,12 @@ class FlashProgrammerGUI:
         if self.stop_requested:
             return "aborted", ""
         return "error", msg
+
+    def io_interrupted(self):
+        """ คืน (state, err) ถ้าควรเลิกทำต่อ มิฉะนั้นคืน None """
+        if self.io_should_stop():
+            return self.io_fail("stopped")
+        return None
 
     @staticmethod
     def fmt_eta(sec):
@@ -1830,8 +2467,189 @@ class FlashProgrammerGUI:
         if self.failed_pages:
             self.notebook.select(self.tab_fa)
 
-    # ---- 1) DUMP -----------------------------------------------------------
-    def cmd_io_dump(self):
+    def io_compare_segments(self, segs, name):
+        """ อ่านชิปกลับมาเทียบกับ segs ทีละ chunk บันทึก mismatch เข้า FA
+            คืน (state, err, mismatch_bytes)  state = ok | aborted | error """
+        total = sum(len(d) for _, d in segs)
+        done = 0
+        mism = 0
+        t0 = time.time()
+        for base, data in segs:
+            pos = 0
+            while pos < len(data):
+                it = self.io_interrupted()
+                if it:
+                    return it[0], it[1], mism
+                n = min(IO_READ_CHUNK, len(data) - pos)
+                blk = self.io_read_block(base + pos, n)
+                if blk is None:
+                    st, er = self.io_fail(f"read failed @ 0x{base + pos:06X}")
+                    return st, er, mism
+                mism += self.io_record_mismatches(base + pos, bytes(data[pos:pos + n]), blk)
+                self.mark_tested(base + pos, n)
+                pos += n
+                done += n
+                self.io_progress(name, done, total, t0)
+        return "ok", "", mism
+
+    # ---- 1) PROGRAM  (.hex -> chip) ----------------------------------------
+    def cmd_io_program(self):
+        if not self.check_jedec_requirement():
+            return
+        path = self.ent_io_file.get().strip()
+        segs = self.load_hex_file(path)
+        if not segs:
+            return
+        if not self.check_unlocked():
+            return
+
+        do_erase = self.var_io_erase.get()
+        do_verify = self.var_io_verify.get()
+        total = sum(len(d) for _, d in segs)
+        sectors = set()
+        for a, d in segs:
+            sectors.update(range(a // 4096, (a + len(d) - 1) // 4096 + 1))
+        sectors = sorted(sectors)
+        lo = segs[0][0]
+        hi = segs[-1][0] + len(segs[-1][1]) - 1
+
+        if do_erase:
+            warn = (f"จะ Erase {len(sectors)} sector (4KB) ก่อนเขียน — ข้อมูลเดิมใน sector เหล่านั้นจะหายทั้งหมด "
+                    f"(รวมส่วนที่ไฟล์ไม่ได้ครอบคลุม)")
+        else:
+            warn = "⚠️ ไม่ Erase ก่อน — flash เปลี่ยน 1→0 ได้อย่างเดียว ผลอาจเพี้ยนถ้ายังไม่ได้ลบ"
+        if not messagebox.askyesno(
+                "⚡ Program File → Chip",
+                f"ไฟล์: {os.path.basename(path)}\n{len(segs)} segment | {total:,} bytes\n"
+                f"ช่วง 0x{lo:06X} - 0x{hi:06X}\n\n{warn}\n\nดำเนินการต่อหรือไม่?",
+                default="no"):
+            return
+
+        self.io_log("=" * 42)
+        self.io_log(f"⚡ PROGRAM {os.path.basename(path)} → chip")
+        self.io_describe_segments(segs)
+        self.io_log(f"   Erase first: {'YES' if do_erase else 'NO'} | Verify after: {'YES' if do_verify else 'NO'}")
+
+        state, err = "ok", ""
+        mism = 0
+        t_all = time.time()
+        self.clear_fa_data()      # ข้อมูลในชิปกำลังเปลี่ยน ผลทดสอบเก่าใช้ไม่ได้แล้ว
+        self.clear_verified()
+        self.io_begin()
+        try:
+            # --- phase 1: ERASE ---
+            if do_erase:
+                t0 = time.time()
+                for i, s in enumerate(sectors, 1):
+                    it = self.io_interrupted()
+                    if it:
+                        state, err = it
+                        break
+                    r = self.execute_cmd_with_progress(f"ERASE:0x{s * 4096:06X}", ["ERASE:OK"], show_progress=False)
+                    if not (r and r.startswith("ERASE:OK")):
+                        state, err = self.io_fail(f"erase failed @ sector {s}")
+                        break
+                    self.io_progress("ERASE", i, len(sectors), t0)
+
+            # --- phase 2: WRITE ---
+            if state == "ok":
+                t0 = time.time()
+                done = 0
+                for base, data in segs:
+                    pos = 0
+                    while pos < len(data):
+                        it = self.io_interrupted()
+                        if it:
+                            state, err = it
+                            break
+                        n = min(IO_WRITE_CHUNK, len(data) - pos)
+                        chunk = bytes(data[pos:pos + n])
+                        # ถ้า Erase แล้ว chunk ที่เป็น 0xFF ล้วนไม่ต้องเขียน (เร็วขึ้น)
+                        if not (do_erase and chunk.count(0xFF) == n):
+                            r = self.execute_cmd_with_progress(
+                                f"WRITE_DATA:0x{base + pos:06X}:{chunk.hex().upper()}",
+                                ["WRITE_DATA:OK"], show_progress=False)
+                            if r != "WRITE_DATA:OK":
+                                state, err = self.io_fail(f"write failed @ 0x{base + pos:06X}")
+                                break
+                        pos += n
+                        done += n
+                        self.io_progress("WRITE", done, total, t0)
+                    if state != "ok":
+                        break
+
+            # --- phase 3: VERIFY ---
+            if state == "ok" and do_verify:
+                state, err, mism = self.io_compare_segments(segs, "VERIFY")
+        finally:
+            self.io_end()
+
+        if state != "ok":
+            self.result_partial = True
+        dt = time.time() - t_all
+        if state == "ok":
+            if do_verify and mism:
+                self.io_log(f"🔴 PROGRAMMED but VERIFY FAILED: {mism:,} mismatched bytes in {len(self.failed_pages)} page(s) "
+                            f"({dt:.1f}s) — ดูแท็บ Failure Analysis")
+            elif do_verify:
+                self.io_log(f"🟢 PROGRAM + VERIFY OK: {total:,} bytes ({dt:.1f}s)")
+            else:
+                self.io_log(f"✅ Programmed {total:,} bytes ({dt:.1f}s) — ไม่ได้ Verify")
+            if not self.closing and not (do_verify and mism):
+                messagebox.showinfo("Program complete", f"เขียน {total:,} bytes เสร็จแล้ว ({dt:.1f}s)")
+        elif state == "aborted":
+            self.io_log("[ABORTED] Program stopped by user — ⚠️ ชิปอาจถูกเขียนไม่ครบ")
+        else:
+            self.io_log(f"❌ Program failed: {err} — ⚠️ ชิปอาจถูกเขียนไม่ครบ")
+
+        self.io_show_fa_results()
+
+    # ---- 2) COMPARE  (.hex vs chip) ----------------------------------------
+    def cmd_io_compare(self):
+        if not self.check_jedec_requirement():
+            return
+        path = self.ent_io_file.get().strip()
+        if not path:
+            self.cmd_io_browse()
+            path = self.ent_io_file.get().strip()
+            if not path:
+                return
+        segs = self.load_hex_file(path)
+        if not segs:
+            return
+        total = sum(len(d) for _, d in segs)
+
+        self.io_log("=" * 42)
+        self.io_log(f"⚖️ COMPARE {os.path.basename(path)} vs chip")
+        self.io_describe_segments(segs)
+        self.io_begin()
+        self.clear_fa_data()
+        self.clear_verified()
+        t0 = time.time()
+        try:
+            state, err, mism = self.io_compare_segments(segs, "COMPARE")
+        finally:
+            self.io_end()
+
+        if state != "ok":
+            self.result_partial = True
+        dt = time.time() - t0
+        if state == "ok":
+            if mism:
+                self.io_log(f"🔴 DIFFERENT: {mism:,} mismatched bytes in {len(self.failed_pages)} page(s) "
+                            f"({dt:.1f}s) — ดูแท็บ Failure Analysis")
+            else:
+                self.io_log(f"🟢 IDENTICAL: ข้อมูลในไฟล์ {total:,} bytes ตรงกับชิปทุก byte ({dt:.1f}s)")
+        elif state == "aborted":
+            self.io_log("[ABORTED] Compare stopped by user (ผลเป็นเพียงบางส่วน)")
+        else:
+            self.io_log(f"❌ Compare failed: {err}")
+
+        if self.tested_sectors or self.failed_pages:
+            self.io_show_fa_results()
+
+    # ---- 3) EXPORT  (chip -> .hex) -----------------------------------------
+    def cmd_io_export(self):
         if not self.check_jedec_requirement():
             return
         if not self.read_target_entries(self.ent_io_addr, self.ent_io_len):
@@ -1840,38 +2658,42 @@ class FlashProgrammerGUI:
 
         ts = time.strftime("%Y%m%d_%H%M%S")
         path = filedialog.asksaveasfilename(
-            defaultextension=".bin",
-            initialfile=f"dump_0x{addr:06X}_{length}B_{ts}.bin",
-            filetypes=[("Binary", "*.bin"), ("All Files", "*.*")],
-            title="Save Flash Dump")
+            defaultextension=".hex",
+            initialfile=f"dump_0x{addr:06X}_{length}B_{ts}.hex",
+            filetypes=[("Intel HEX", "*.hex"), ("All Files", "*.*")],
+            title="Export Flash as Intel HEX")
         if not path:
             return
 
-        tmp = path + ".part"  # เขียนลงไฟล์ชั่วคราวก่อน กันได้ไฟล์ dump ที่ไม่ครบแต่ดูเหมือนสมบูรณ์
+        tmp = path + ".part"  # เขียนลงไฟล์ชั่วคราวก่อน กันได้ไฟล์ที่ไม่ครบแต่ดูเหมือนสมบูรณ์
+        skip_ff = self.var_io_skipff.get()
         sha = hashlib.sha256()
         state, err = "ok", ""
         t0 = time.time()
         self.io_log("=" * 42)
-        self.io_log(f"📤 DUMP 0x{addr:06X} - 0x{addr + length - 1:06X} ({length:,} B) -> {os.path.basename(path)}")
+        self.io_log(f"📤 EXPORT 0x{addr:06X} - 0x{addr + length - 1:06X} ({length:,} B) -> {os.path.basename(path)}"
+                    f"{' (skip 0xFF records)' if skip_ff else ''}")
         self.io_begin()
         try:
-            with open(tmp, "wb") as f:
+            with open(tmp, "w", newline="\r\n", encoding="ascii") as f:
+                writer = IntelHexWriter(f, skip_ff=skip_ff)
                 done = 0
                 while done < length:
-                    if self.io_should_stop():
-                        state, err = self.io_fail("stopped")
-                        if state == "ok":
-                            state = "aborted"
+                    it = self.io_interrupted()
+                    if it:
+                        state, err = it
                         break
                     n = min(IO_READ_CHUNK, length - done)
                     blk = self.io_read_block(addr + done, n)
                     if blk is None:
                         state, err = self.io_fail(f"read failed @ 0x{addr + done:06X}")
                         break
-                    f.write(blk)
+                    writer.write(addr + done, blk)
                     sha.update(blk)
                     done += n
-                    self.io_progress("DUMP", done, length, t0)
+                    self.io_progress("EXPORT", done, length, t0)
+                if state == "ok":
+                    writer.finish()
         except OSError as e:
             state, err = "error", f"file error: {e}"
         finally:
@@ -1890,119 +2712,13 @@ class FlashProgrammerGUI:
 
         dt = time.time() - t0
         if state == "ok":
-            self.io_log(f"✅ Dump complete in {dt:.1f}s | SHA-256: {sha.hexdigest()}")
+            self.io_log(f"✅ Export complete in {dt:.1f}s | data SHA-256: {sha.hexdigest()}")
             if not self.closing:
-                messagebox.showinfo("Dump complete", f"บันทึกแล้ว: {path}\nSHA-256:\n{sha.hexdigest()}")
+                messagebox.showinfo("Export complete", f"บันทึกแล้ว: {path}\nData SHA-256:\n{sha.hexdigest()}")
         elif state == "aborted":
-            self.io_log("[ABORTED] Dump stopped by user (ไม่ได้บันทึกไฟล์)")
+            self.io_log("[ABORTED] Export stopped by user (ไม่ได้บันทึกไฟล์)")
         else:
-            self.io_log(f"❌ Dump failed: {err}")
-
-    # ---- 2) COMPARE --------------------------------------------------------
-    def cmd_io_compare(self):
-        if not self.check_jedec_requirement():
-            return
-        path = self.ent_io_file.get().strip()
-        if not path:
-            self.cmd_io_browse()
-            path = self.ent_io_file.get().strip()
-            if not path:
-                return
-        try:
-            with open(path, "rb") as f:
-                data = f.read()
-        except OSError as e:
-            messagebox.showerror("Error", f"Cannot read file: {e}")
-            return
-        size = len(data)
-        if size == 0:
-            messagebox.showerror("Error", "ไฟล์ว่าง (0 bytes)")
-            return
-        if not self.read_target_entries(self.ent_io_addr, None):
-            return
-        base = self.target_hex_addr
-        if base + size > self.chip_size:
-            messagebox.showerror("Error", f"ไฟล์ {size:,} bytes ที่ 0x{base:06X} เกินขนาด chip ({self.chip_label})")
-            return
-
-        state, err = "ok", ""
-        mismatch_bytes = 0
-        t0 = time.time()
-        self.io_log("=" * 42)
-        self.io_log(f"⚖️ COMPARE {os.path.basename(path)} ({size:,} B) vs chip @ 0x{base:06X}")
-        self.io_begin()
-        self.clear_fa_data()
-        self.clear_verified()
-        try:
-            done = 0
-            while done < size:
-                if self.io_should_stop():
-                    state, err = self.io_fail("stopped")
-                    if state == "ok":
-                        state = "aborted"
-                    break
-                n = min(IO_READ_CHUNK, size - done)
-                blk = self.io_read_block(base + done, n)
-                if blk is None:
-                    state, err = self.io_fail(f"read failed @ 0x{base + done:06X}")
-                    break
-                mismatch_bytes += self.io_record_mismatches(base + done, data[done:done + n], blk)
-                self.mark_tested(base + done, n)
-                done += n
-                self.io_progress("COMPARE", done, size, t0)
-        finally:
-            self.io_end()
-
-        dt = time.time() - t0
-        if state == "ok":
-            if mismatch_bytes:
-                self.io_log(f"🔴 DIFFERENT: {mismatch_bytes:,} mismatched bytes in {len(self.failed_pages)} page(s) "
-                            f"({dt:.1f}s) — ดูแท็บ Failure Analysis")
-            else:
-                self.io_log(f"🟢 IDENTICAL: ไฟล์ตรงกับชิปทุก byte ({dt:.1f}s)")
-        elif state == "aborted":
-            self.io_log("[ABORTED] Compare stopped by user (ผลเป็นเพียงบางส่วน)")
-        else:
-            self.io_log(f"❌ Compare failed: {err}")
-
-        if self.tested_sectors or self.failed_pages:
-            self.io_show_fa_results()
-
-    # ---- 3) BLANK CHECK ----------------------------------------------------
-    def cmd_io_blank_check(self):
-        if not self.check_jedec_requirement():
-            return
-        if not self.read_target_entries(self.ent_io_addr, self.ent_io_len):
-            return
-        addr, length = self.target_hex_addr, self.target_len
-        full = (addr == 0 and length == self.chip_size)
-
-        self.io_log("=" * 42)
-        self.io_log(f"🧼 BLANK CHECK 0x{addr:06X} - 0x{addr + length - 1:06X} ({length:,} B) — expect all 0xFF")
-        self.io_begin()
-        self.clear_fa_data()
-        self.set_verified(0, "FF", addr, length)  # Hex Viewer จะไฮไลต์ byte ที่ไม่ใช่ 0xFF
-        t0 = time.time()
-        try:
-            self.update_phase_status("[ Phase: BLANK CHECK... ]")
-            cmd = "VERIFY_FULL_PAT:0:FF" if full else f"VERIFY:0x{addr:06X}:{length}:0:FF"
-            resp = self.execute_cmd_with_progress(cmd, ["VERIFY:OK", "VERIFY:FAIL:"])
-        finally:
-            self.io_end()
-
-        dt = time.time() - t0
-        if resp == "VERIFY:OK":
-            self.mark_tested(addr, length)
-            self.io_log(f"🟢 BLANK: ทุก byte เป็น 0xFF ({dt:.2f}s)")
-        elif resp and resp.startswith("VERIFY:FAIL:"):
-            self.mark_tested(addr, length)
-            cnt, where = self.parse_verify_fail(resp)
-            self.io_log(f"🔴 NOT BLANK: {cnt} bytes ไม่ใช่ 0xFF — แรกสุดที่ {where} ({dt:.2f}s)")
-        else:
-            self.io_log("❌ Blank check: no valid response (timeout/abort/error)")
-
-        if self.tested_sectors or self.failed_pages:
-            self.io_show_fa_results()
+            self.io_log(f"❌ Export failed: {err}")
 
     # =========================================================================
     # SYSTEM OPERATIONS & HANDLERS
@@ -2035,7 +2751,7 @@ class FlashProgrammerGUI:
                 self.ops_log("[SYSTEM] ⚠️ Cannot change SPI frequency while an operation is running.")
                 return
             freq_str = self.freq_cb.get().split(" ")[0]
-            resp = self.send_raw_cmd(f"SET_FREQ:{freq_str}")
+            resp = self.send_raw_cmd(f"SET_FREQ:{freq_str}", "FREQ:")
             if resp and resp.startswith("FREQ:OK"):
                 self.ops_log(f"[SYSTEM] SPI Frequency changed to {freq_str} MHz")
 
@@ -2066,7 +2782,10 @@ class FlashProgrammerGUI:
                 self.ser.dtr = False
                 self.ser.rts = False
                 self.ser.open()
-                time.sleep(1.8)
+                end_wait = time.time() + 1.8   # รอ ESP32 พร้อม โดยไม่บล็อก UI
+                while time.time() < end_wait:
+                    self.root.update()
+                    time.sleep(0.02)
                 self.ser.reset_input_buffer()
                 self.set_led_status(True)
                 self.on_freq_changed()
@@ -2075,13 +2794,35 @@ class FlashProgrammerGUI:
                 messagebox.showerror("Error", f"Failed to connect: {e}")
                 self.set_led_status(False)
 
-    def send_raw_cmd(self, command):
+    def send_raw_cmd(self, command, expect=None, timeout=3.0):
+        """ ส่งคำสั่งแล้วอ่านทีละบรรทัดจนเจอบรรทัดที่ขึ้นต้นด้วย expect (ข้ามขยะ/boot log) """
+        if not self.is_connected() or self.busy:
+            return None
+        self.busy = True
+        ser = self.ser
+        old_timeout = ser.timeout
         try:
-            self.ser.reset_input_buffer()
-            self.ser.write((command + "\n").encode('utf-8'))
-            return self.ser.readline().decode('utf-8', errors='ignore').strip()
+            ser.reset_input_buffer()
+            ser.write((command + "\n").encode('utf-8'))
+            ser.timeout = 0.1
+            buf = bytearray()
+            end = time.time() + timeout
+            while time.time() < end:
+                self.root.update()
+                line = self.read_line(ser, buf)
+                if not line:
+                    continue
+                if expect is None or line.startswith(expect) or line.startswith("ERR:"):
+                    return line
+            return None
         except Exception:
             return None
+        finally:
+            self.busy = False
+            try:
+                ser.timeout = old_timeout
+            except Exception:
+                pass
 
     def execute_cmd_with_progress(self, command, expected_end_tokens, timeout=60.0, show_progress=True):
         """ timeout เป็น idle timeout: นับจากบรรทัดล่าสุดที่ได้รับ (PROGRESS ที่ส่งมาเรื่อยๆ ถือว่ายังไม่ค้าง) """
@@ -2112,6 +2853,8 @@ class FlashProgrammerGUI:
                 self.root.update()
                 if self.stop_requested:
                     # cmd_stop ส่ง STOP ไปแล้ว ไม่ส่งซ้ำ แต่รอ ABORTED แล้วเคลียร์ buffer
+                    if command.startswith("VERIFY"):
+                        self.result_partial = True
                     self.ops_log("[ABORTED] Operation stopped by user!")
                     self.drain_after_stop()
                     self.update_progress(0)
@@ -2119,6 +2862,8 @@ class FlashProgrammerGUI:
                     break
 
                 if time.time() - start_time > timeout:
+                    if command.startswith("VERIFY"):
+                        self.result_partial = True
                     self.ops_log("[ERROR] Operation timed out (no data from ESP32)! Sending STOP...")
                     try:
                         ser.write(b"STOP\n")  # สั่ง ESP32 หยุดด้วย ไม่ปล่อยให้ค้างทำงานต่อ
@@ -2143,13 +2888,18 @@ class FlashProgrammerGUI:
                 elif line.startswith("FAIL_ADDR:"):
                     self.record_fail_line(line)
                 elif line == "ABORTED":
+                    if command.startswith("VERIFY"):
+                        self.result_partial = True
                     self.ops_log("[ABORTED] Hardware operation canceled.")
                     self.update_progress(0)
                     self.update_phase_status("[ State: IDLE ]")
                     break
-                elif line.startswith("ERR"):
+                elif line.startswith("ERR:"):
                     # firmware ตอบ error -> เลิกรอทันที ไม่รอจน timeout
+                    if command.startswith("VERIFY"):
+                        self.result_partial = True
                     self.ops_log(f"[FIRMWARE ERROR] {line}")
+                    self.io_log(f"[FIRMWARE ERROR] {line}")
                     break
                 else:
                     for token in expected_end_tokens:
@@ -2198,6 +2948,7 @@ class FlashProgrammerGUI:
         ser = self.ser
         old_timeout = ser.timeout
         buf = bytearray()
+        sweep_done = False
         try:
             ser.reset_input_buffer()
             ser.write(f"ALL_PAT_START:{is_loop}\n".encode('utf-8'))
@@ -2209,11 +2960,21 @@ class FlashProgrammerGUI:
 
             ser.timeout = 0.1
 
+            last_rx = time.time()
             while not self.stop_requested:
                 self.root.update()
                 line = self.read_line(ser, buf)
                 if not line:
+                    if time.time() - last_rx > 60.0:
+                        self.ops_log("[ERROR] Sweep timed out (no data from ESP32 for 60s)! Sending STOP...")
+                        try:
+                            ser.write(b"STOP\n")
+                        except Exception:
+                            pass
+                        self.drain_after_stop()
+                        break
                     continue
+                last_rx = time.time()
 
                 if line.startswith("SWEEP_CYCLE_START:"):
                     curr_cycle = int(line.split(":")[1])
@@ -2250,14 +3011,15 @@ class FlashProgrammerGUI:
                 elif line.startswith("SWEEP_CYCLE_DONE:"):
                     c_num = line.split(":")[1]
                     self.ops_log(f"✅ Sweep Cycle #{c_num} Completed!")
-                    self.tested_sectors.update(range(self.n_sectors))  # ทั้งชิปถูกทดสอบแล้ว
+                    self.mark_all_tested()  # ทั้งชิปถูกทดสอบแล้ว (ทั้งระดับ sector และ page)
+                    sweep_done = True
                     break
 
                 elif line == "ABORTED":
                     self.ops_log("[ABORTED] Sweep operation canceled by user.")
                     break
 
-                elif line.startswith("ERR"):
+                elif line.startswith("ERR:"):
                     self.ops_log(f"[FIRMWARE ERROR] {line}")
                     break
 
@@ -2273,6 +3035,8 @@ class FlashProgrammerGUI:
             except Exception:
                 pass
 
+        if not sweep_done:
+            self.result_partial = True
         if self.closing:
             return
         self.update_progress(0)
@@ -2363,7 +3127,7 @@ class FlashProgrammerGUI:
                     cnt, where = self.parse_verify_fail(resp)
                     self.ops_log(f"[FAILED] 🔴 Full Chip Verification FAILED! ({cnt} errors). First Mismatch @ {where}")
                 if resp and (resp == "VERIFY:OK" or resp.startswith("VERIFY:FAIL:")):
-                    self.tested_sectors.update(range(self.n_sectors))  # ทั้ง OK และ FAIL ถือว่าทดสอบทั้งชิปแล้ว
+                    self.mark_all_tested()  # ทั้ง OK และ FAIL ถือว่าทดสอบทั้งชิปแล้ว
             else:
                 self.set_verified(pat_idx, custom_hex, t_addr, t_len)
                 self.ops_log(f"[ACTION] Verifying Pattern #{pat_idx} at {addr} (Len: {length} bytes)...")
@@ -2420,7 +3184,9 @@ class FlashProgrammerGUI:
                 return
             self.lbl_device.config(text=f"Device: {dev_name}", foreground="#444444")
             self.jedec_read_valid = True
-            self.apply_chip_size(CHIP_BY_CAP[int(id_str.split()[2], 16)])
+            self.device_name = dev_name
+            self.jedec_id_str = id_str
+            self.apply_chip_size(CHIP_BY_CAP.get(int(id_str.split()[2], 16), DEFAULT_CHIP_SIZE))
             self.ops_log(f"[SYSTEM] ✅ Check JEDEC ID Validated: {id_str} ({dev_name})")
         else:
             self.jedec_read_valid = False
