@@ -18,6 +18,7 @@ uint32_t flash_size_bytes = 0x200000; // Default: 2MB / 16Mbit
 #define SECTOR_SIZE_BYTES 4096
 #define PAGE_SIZE_BYTES   256
 #define BLOCK_BUF_SIZE    4096
+#define BAUD_RATE         921600   // ต้องตรงกับ BAUD_RATE ใน GUI (ถ้าจะใช้ 2000000 ให้แก้ทั้งสองฝั่ง)
 
 // SST26VF080A ไม่มี Global Unlock (0x98) / BPR -> ปลดล็อกด้วย WREN + WRSR(0x00)
 static bool g_bp_unlock_mode = false;
@@ -79,12 +80,14 @@ static bool pollLine() {
 // ABORT FLAG (STOP handling) — non-blocking, ไม่กินคำสั่งอื่น, ไม่บล็อก
 // =========================================================================
 static bool g_abort = false;
+static bool g_poll_stop = true;   // false ระหว่าง WRITE_BIN: ห้าม checkStop() กินข้อมูล binary ของ chunk ถัดไป
 static char    stop_acc[16];
 static uint8_t stop_len = 0;
 static bool    stop_ovf = false;
 
 static bool checkStop() {
     if (g_abort) return true;
+    if (!g_poll_stop) return false;
     while (Serial.available()) {
         int c = Serial.read();
         if (c < 0) break;
@@ -209,7 +212,8 @@ bool waitBusyWithProgress(uint32_t timeout_ms, uint32_t total_expected_ms) {
             }
         }
 
-        delay(1);
+        // Page Program ใช้ ~1 ms: ไม่บังคับรอ 1 ms เต็ม / งานนาน (erase) ค่อย delay(1)
+        if (timeout_ms > 100) delay(1); else delayMicroseconds(20);
     }
     return true;
 }
@@ -360,9 +364,7 @@ bool writePage(uint32_t addr, uint8_t *data, uint16_t len) {
     SPI.transfer((addr >> 16) & 0xFF);
     SPI.transfer((addr >> 8) & 0xFF);
     SPI.transfer(addr & 0xFF);
-    for (uint16_t i = 0; i < len; i++) {
-        SPI.transfer(data[i]);
-    }
+    SPI.writeBytes(data, len);
     digitalWrite(PIN_CS, HIGH);
     SPI.endTransaction();
 
@@ -531,6 +533,56 @@ void runAllPatternSweep(bool is_loop) {
     }
 }
 
+// =========================================================================
+// CRC32 (ตรงกับ zlib.crc32 / IEEE 802.3) + BINARY READ
+// =========================================================================
+static uint32_t crc32_update(uint32_t crc, const uint8_t *p, size_t n) {
+    crc = ~crc;
+    while (n--) {
+        crc ^= *p++;
+        for (int k = 0; k < 8; k++) crc = (crc >> 1) ^ (0xEDB88320UL & (0U - (crc & 1U)));
+    }
+    return ~crc;
+}
+
+static void crcRange(uint32_t addr, uint32_t len) {
+    uint32_t crc = 0, done = 0;
+    memset(tx_buf, 0x00, sizeof(tx_buf));
+    while (done < len) {
+        if (checkStop()) return;
+        uint32_t a = addr + done;
+        uint32_t n = min((uint32_t)BLOCK_BUF_SIZE, len - done);
+        SPI.beginTransaction(spiSettings);
+        digitalWrite(PIN_CS, LOW);
+        SPI.transfer(CMD_READ_DATA);
+        SPI.transfer((a >> 16) & 0xFF);
+        SPI.transfer((a >> 8) & 0xFF);
+        SPI.transfer(a & 0xFF);
+        SPI.transferBytes(tx_buf, rx_buf, n);
+        digitalWrite(PIN_CS, HIGH);
+        SPI.endTransaction();
+        crc = crc32_update(crc, rx_buf, n);
+        done += n;
+    }
+    Serial.printf("CRC:%08lX\n", (unsigned long)crc);
+}
+
+// ตอบ "BIN:<len>\n" ตามด้วยข้อมูลดิบ len ไบต์ (เร็วกว่า hex text 3 เท่า)
+static void readBinBlock(uint32_t addr, uint32_t len) {
+    memset(tx_buf, 0x00, len);
+    SPI.beginTransaction(spiSettings);
+    digitalWrite(PIN_CS, LOW);
+    SPI.transfer(CMD_READ_DATA);
+    SPI.transfer((addr >> 16) & 0xFF);
+    SPI.transfer((addr >> 8) & 0xFF);
+    SPI.transfer(addr & 0xFF);
+    SPI.transferBytes(tx_buf, rx_buf, len);
+    digitalWrite(PIN_CS, HIGH);
+    SPI.endTransaction();
+    Serial.printf("BIN:%lu\n", (unsigned long)len);
+    Serial.write(rx_buf, len);
+}
+
 void readDataHex(uint32_t start_addr, uint32_t len) {
     memset(tx_buf, 0x00, len);
 
@@ -620,6 +672,46 @@ static void handleWriteData(uint32_t addr, const char *hex) {
     if (ok) Serial.println("WRITE_DATA:OK");
 }
 
+// =========================================================================
+// WRITE_BIN:0xADDR:LEN\n  + ข้อมูลดิบ LEN ไบต์  ->  WRITE_BIN:OK
+// GUI ส่งต่อเนื่องได้ (pipeline) โดยไม่ต้องรอ ack ทีละ chunk (จำกัดไม่เกิน 2 chunk ค้าง
+// เพื่อไม่ให้ล้น RX buffer 16384)
+// =========================================================================
+static bool readExact(uint8_t *dst, uint32_t n, uint32_t timeout_ms) {
+    uint32_t got = 0;
+    uint32_t t0 = millis();
+    while (got < n) {
+        int avail = Serial.available();
+        if (avail > 0) {
+            uint32_t want = (uint32_t)avail;
+            if (want > n - got) want = n - got;
+            got += (uint32_t)Serial.readBytes(dst + got, want);
+            t0 = millis();
+        } else if (millis() - t0 > timeout_ms) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void handleWriteBin(uint32_t addr, uint32_t len) {
+    if (len == 0 || len > BLOCK_BUF_SIZE) { Serial.println("ERR:BAD_LEN"); return; }
+    if (!readExact(wr_buf, len, 2000)) { Serial.println("ERR:BIN_TIMEOUT"); return; }
+    if (!rangeOk(addr, len)) { Serial.println("ERR:BAD_RANGE"); return; }
+
+    g_poll_stop = false;
+    uint32_t off = 0;
+    bool ok = true;
+    while (off < len && ok) {
+        uint32_t a = addr + off;
+        uint16_t n = (uint16_t)min((uint32_t)(PAGE_SIZE_BYTES - (a & 0xFF)), len - off);
+        ok = writePage(a, wr_buf + off, n);
+        off += n;
+    }
+    g_poll_stop = true;
+    if (ok) Serial.println("WRITE_BIN:OK");
+}
+
 static void handleCommand(char *line) {
     if (line[0] == 0) return;
 
@@ -700,6 +792,29 @@ static void handleCommand(char *line) {
         if (!rangeOk(addr, len) || len > BLOCK_BUF_SIZE) { Serial.println("ERR:BAD_RANGE"); return; }
         readDataHex(addr, len);
 
+    } else if (strcmp(cmd, "VERSION") == 0) {
+        Serial.println("VERSION:3:CRC,READ_BIN,WRITE_BIN");
+
+    } else if (strcmp(cmd, "WRITE_BIN") == 0) {
+        if (!argsOk(f, nf, 3)) { Serial.println("ERR:BAD_ARGS"); return; }
+        uint32_t addr = strtoul(f[1], NULL, 16);
+        uint32_t len = strtoul(f[2], NULL, 10);
+        handleWriteBin(addr, len);
+
+    } else if (strcmp(cmd, "READ_BIN") == 0) {
+        if (!argsOk(f, nf, 3)) { Serial.println("ERR:BAD_ARGS"); return; }
+        uint32_t addr = strtoul(f[1], NULL, 16);
+        uint32_t len = strtoul(f[2], NULL, 10);
+        if (!rangeOk(addr, len) || len > BLOCK_BUF_SIZE) { Serial.println("ERR:BAD_RANGE"); return; }
+        readBinBlock(addr, len);
+
+    } else if (strcmp(cmd, "CRC") == 0) {
+        if (!argsOk(f, nf, 3)) { Serial.println("ERR:BAD_ARGS"); return; }
+        uint32_t addr = strtoul(f[1], NULL, 16);
+        uint32_t len = strtoul(f[2], NULL, 10);
+        if (!rangeOk(addr, len)) { Serial.println("ERR:BAD_RANGE"); return; }
+        crcRange(addr, len);
+
     } else if (strcmp(cmd, "WRITE_PAT") == 0) {
         if (!argsOk(f, nf, 5)) { Serial.println("ERR:BAD_ARGS"); return; }
         uint32_t addr = strtoul(f[1], NULL, 16);
@@ -753,8 +868,8 @@ static void handleCommand(char *line) {
 // SETUP & MAIN LOOP
 // =========================================================================
 void setup() {
-    Serial.setRxBufferSize(8192);   // ต้องเรียกก่อน begin() — รองรับ WRITE_DATA บรรทัดยาว ~2KB+
-    Serial.begin(921600);
+    Serial.setRxBufferSize(16384);   // ต้องเรียกก่อน begin() — รองรับ WRITE_DATA บรรทัดยาว ~2KB+
+    Serial.begin(BAUD_RATE);
 
     pinMode(PIN_CS, OUTPUT);
     digitalWrite(PIN_CS, HIGH);

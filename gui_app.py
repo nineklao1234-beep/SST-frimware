@@ -3,6 +3,7 @@ import csv
 import bisect
 import os
 import hashlib
+import zlib
 import tkinter as tk
 from tkinter import ttk, messagebox, scrolledtext, filedialog
 import serial
@@ -21,8 +22,11 @@ CHIP_BY_CAP = {0x18: 0x100000, 0x40: 0x100000, 0x41: 0x200000, 0x42: 0x400000, 0
 DEFAULT_CHIP_SIZE = 0x200000
 SWEEP_CUSTOM_HEX = "A5"   # ต้องตรงกับ custom_vals[4] ใน firmware (runAllPatternSweep)
 
+BAUD_RATE = 921600      # ต้องตรงกับ BAUD_RATE ใน firmware (ถ้าจะใช้ 2000000 ให้แก้ทั้งสองฝั่ง)
+IO_WINDOW = 2          # จำนวน WRITE_BIN ที่ส่งค้างได้พร้อมกัน (RX buffer firmware 16384 -> ไม่เกิน 3)
+CRC_BLOCK = 65536       # ขนาดบล็อกที่ให้ชิปคำนวณ CRC32 ตอน Verify/Compare (ตรงกัน = ไม่ต้องอ่านข้อมูลกลับ)
 IO_READ_CHUNK = 4096     # ขนาดต่อคำสั่ง READ ตอน Export/Compare/Verify (เท่ากับที่ Hex Viewer ใช้อยู่)
-IO_WRITE_CHUNK = 1024    # ขนาดต่อคำสั่ง WRITE_DATA ตอน Program (firmware รับได้สูงสุด 4096)
+IO_WRITE_CHUNK = 4096    # ขนาดต่อคำสั่ง WRITE_DATA ตอน Program (firmware รับได้สูงสุด 4096)
 
 # ---- Flash Bitmap: ค่าเลย์เอาต์ของแต่ละโหมด (แก้ที่นี่ที่เดียว) ----
 BITMAP_MODE_SECTOR = "Sector"
@@ -166,6 +170,8 @@ class FlashProgrammerGUI:
         self.busy = False              # กันสั่งงานซ้อนระหว่างที่คำสั่งกำลังรัน
         self.closing = False
         self.job_running = False       # งาน Import/Export ที่ Python คุมเอง (หลายคำสั่งต่อเนื่อง)
+        self.fw_caps = set()           # ความสามารถของ firmware (จากคำสั่ง VERSION)
+        self.fw_version = "?"
         self.fa_unsaved = False        # มีผล FA ที่ยังไม่ได้ export หรือไม่
 
         # ขนาดชิปปัจจุบัน (ปรับตาม JEDEC ID ตอน Read ID)
@@ -617,6 +623,7 @@ class FlashProgrammerGUI:
             self.update_progress(0)
             self.update_phase_status("[ State: IDLE ]")
             self.jedec_read_valid = False
+            self.fw_caps = set()
             self.update_lock_ui(False)
 
     def handle_disconnect(self, err=None):
@@ -2396,10 +2403,13 @@ class FlashProgrammerGUI:
 
     def io_should_stop(self):
         """ เรียกระหว่าง chunk: ให้ UI ตอบสนอง (กด STOP ได้) แล้วเช็กว่าควรเลิกหรือไม่ """
-        try:
-            self.root.update()
-        except tk.TclError:
-            return True
+        now = time.time()
+        if now - getattr(self, "_io_last_upd", 0.0) >= 0.03:   # อัปเดต UI ไม่เกิน ~30 ครั้ง/วินาที
+            self._io_last_upd = now
+            try:
+                self.root.update()
+            except tk.TclError:
+                return True
         return self.stop_requested or self.closing or not self.is_connected()
 
     def io_fail(self, msg):
@@ -2423,21 +2433,192 @@ class FlashProgrammerGUI:
 
     def io_progress(self, name, done, total, t0):
         pct = int(done * 100 / total) if total else 100
+        now = time.time()
+        if done < total and now - getattr(self, "_io_last_ui", 0.0) < 0.1:
+            return   # ลดงานวาด UI: อัปเดตไม่เกิน 10 ครั้ง/วินาที
+        self._io_last_ui = now
         elapsed = time.time() - t0
         eta = elapsed * (total - done) / done if done else 0
         self.update_progress(pct)
         self.update_phase_status(f"[ {name} {pct}% | ETA {self.fmt_eta(eta)} ]")
 
     # ---- low-level flash access -------------------------------------------
+    def check_firmware_version(self):
+        """ ถามเวอร์ชัน/ความสามารถของ firmware (เรียกหลัง Read JEDEC ID สำเร็จ) """
+        self.fw_caps = set()
+        resp = self.execute_cmd_with_progress("VERSION", ["VERSION:"], timeout=3.0, show_progress=False)
+        if resp and resp.startswith("VERSION:"):
+            parts = resp.split(":")
+            self.fw_version = parts[1] if len(parts) > 1 else "?"
+            self.fw_caps = set(c for c in (parts[2].split(",") if len(parts) > 2 else []) if c)
+            self.ops_log(f"[SYSTEM] Firmware v{self.fw_version} | features: {', '.join(sorted(self.fw_caps)) or '-'}")
+            return True
+        if self.is_connected():
+            self.ops_log("[WARN] Firmware เก่า (ไม่มีคำสั่ง VERSION) — Import/Export จะไม่ทำงาน ต้องแฟลช firmware v3")
+            messagebox.showwarning("Firmware เก่า",
+                                   "firmware บนบอร์ดเป็นเวอร์ชันเก่า (ไม่มี CRC / READ_BIN / WRITE_BIN)\n"
+                                   "แท็บ Import / Export จะใช้ไม่ได้ กรุณาแฟลช firmware v3 แล้วกด Read JEDEC ID อีกครั้ง")
+        return False
+
+    def need_caps(self, *caps):
+        miss = [c for c in caps if c not in self.fw_caps]
+        if miss:
+            messagebox.showerror("Firmware ไม่รองรับ",
+                                 f"firmware บนบอร์ดยังไม่มีคำสั่ง: {', '.join(miss)}\n"
+                                 "กรุณาแฟลช firmware v3 แล้วกด Read JEDEC ID อีกครั้ง")
+            return False
+        return True
+
     def io_read_block(self, addr, length):
-        resp = self.execute_cmd_with_progress(f"READ:0x{addr:06X}:{length}", ["DATA:"], show_progress=False)
-        if not resp or not resp.startswith("DATA:"):
+        """ อ่านแบบ binary (READ_BIN) เร็วกว่า hex text ~3 เท่า  ต้องใช้ firmware ที่มีคำสั่ง READ_BIN """
+        if self.busy or not self.is_connected():
             return None
+        self.busy = True
+        ser = self.ser
+        old = ser.timeout
         try:
-            data = bytes.fromhex(resp[5:].strip())
-        except ValueError:
+            ser.reset_input_buffer()
+            ser.write(f"READ_BIN:0x{addr:06X}:{length}\n".encode())
+            ser.timeout = 3
+            head = ser.readline().decode(errors="ignore").strip()
+            if head != f"BIN:{length}":
+                if head:
+                    self.io_log(f"[FIRMWARE] {head}")
+                return None
+            data = ser.read(length)
+            return data if len(data) == length else None
+        except Exception as e:
+            self.handle_disconnect(e)
             return None
-        return data if len(data) == length else None
+        finally:
+            self.busy = False
+            try:
+                ser.timeout = old
+            except Exception:
+                pass
+
+    @staticmethod
+    def io_iter_runs(base, data, skip_ff):
+        """ แบ่งข้อมูลเป็น "run" ต่อเนื่อง (<= IO_WRITE_CHUNK) โดยข้าม page (256B) ที่เป็น 0xFF ล้วนถ้า skip_ff
+            yield (addr, bytes, scanned) — scanned = จำนวนไบต์ของ segment ที่สแกนผ่านแล้ว (ไว้ทำ progress) """
+        cur_a = 0
+        cur = None
+        pos = 0
+        n = len(data)
+        while pos < n:
+            a = base + pos
+            end = min(n, pos + 256 - (a & 0xFF))
+            piece = bytes(data[pos:end])
+            before = pos
+            pos = end
+            if skip_ff and piece.count(0xFF) == len(piece):
+                if cur is not None:
+                    yield cur_a, bytes(cur), before
+                    cur = None
+                continue
+            if cur is not None and cur_a + len(cur) == a and len(cur) + len(piece) <= IO_WRITE_CHUNK:
+                cur.extend(piece)
+            else:
+                if cur is not None:
+                    yield cur_a, bytes(cur), before
+                cur_a = a
+                cur = bytearray(piece)
+        if cur is not None:
+            yield cur_a, bytes(cur), n
+
+    def io_write_segments(self, segs, skip_ff, total):
+        """ เขียน segs ลงชิปด้วย WRITE_BIN แบบ pipeline (ส่งค้างได้ IO_WINDOW chunk ไม่ต้องรอ ack ทีละก้อน)
+            คืน (state, err, sent_bytes)  state = ok | aborted | error """
+        if self.busy or not self.is_connected():
+            return "error", "serial busy / disconnected", 0
+        self.busy = True
+        ser = self.ser
+        old_timeout = ser.timeout
+        buf = bytearray()
+        st = {"inflight": 0, "state": "ok", "err": "", "last": time.time()}
+        sent = 0
+        t0 = time.time()
+
+        def pump():
+            line = self.read_line(ser, buf)
+            if not line:
+                return
+            if line == "WRITE_BIN:OK":
+                st["inflight"] = max(0, st["inflight"] - 1)
+                st["last"] = time.time()
+            elif line.startswith("ERR:"):
+                st["inflight"] = max(0, st["inflight"] - 1)
+                if st["state"] == "ok":
+                    st["state"], st["err"] = "error", f"firmware {line}"
+                self.io_log(f"[FIRMWARE ERROR] {line}")
+
+        try:
+            ser.reset_input_buffer()
+            ser.timeout = 0.005
+            done_base = 0
+            for base, data in segs:
+                for addr, run, scanned in self.io_iter_runs(base, data, skip_ff):
+                    while st["state"] == "ok" and st["inflight"] >= IO_WINDOW:
+                        pump()
+                        it = self.io_interrupted()
+                        if it:
+                            st["state"], st["err"] = it
+                        elif time.time() - st["last"] > 15:
+                            st["state"], st["err"] = "error", "write timeout (ไม่มี ack จาก firmware)"
+                    if st["state"] == "ok":
+                        it = self.io_interrupted()
+                        if it:
+                            st["state"], st["err"] = it
+                    if st["state"] != "ok":
+                        break
+                    if st["inflight"] == 0:
+                        st["last"] = time.time()
+                    ser.write(f"WRITE_BIN:0x{addr:06X}:{len(run)}\n".encode() + run)
+                    st["inflight"] += 1
+                    sent += len(run)
+                    pump()
+                    self.io_progress("WRITE", done_base + scanned, total, t0)
+                if st["state"] != "ok":
+                    break
+                done_base += len(data)
+
+            # รอ ack ที่ค้างอยู่ให้ครบ (firmware ยังเขียน chunk ที่ส่งไปแล้วอยู่) กัน serial เหลื่อม
+            idle_limit = 15 if st["state"] == "ok" else 3
+            st["last"] = time.time()
+            while st["inflight"] > 0 and time.time() - st["last"] < idle_limit:
+                pump()
+                if not self.is_connected():
+                    st["state"], st["err"] = "error", "serial disconnected"
+                    break
+                self.io_should_stop()   # ให้ UI ตอบสนองต่อ (ไม่เปลี่ยนผล เพราะส่งครบแล้ว)
+            if st["inflight"] > 0 and st["state"] == "ok":
+                st["state"], st["err"] = "error", "write timeout (ack ไม่ครบ)"
+            if st["state"] == "ok":
+                self.io_progress("WRITE", total, total, t0)
+            try:
+                ser.reset_input_buffer()
+            except Exception:
+                pass
+        except Exception as e:
+            self.handle_disconnect(e)
+            st["state"], st["err"] = "error", f"serial error: {e}"
+        finally:
+            self.busy = False
+            try:
+                ser.timeout = old_timeout
+            except Exception:
+                pass
+        return st["state"], st["err"], sent
+
+    def io_crc_remote(self, addr, length):
+        """ ให้ชิป/ESP32 คำนวณ CRC32 ของช่วง addr..addr+length แล้วคืนค่า (None ถ้าไม่สำเร็จ) """
+        r = self.execute_cmd_with_progress(f"CRC:0x{addr:06X}:{length}", ["CRC:"], show_progress=False)
+        if r and r.startswith("CRC:"):
+            try:
+                return int(r[4:].strip(), 16)
+            except ValueError:
+                return None
+        return None
 
     def io_record_mismatches(self, base, expected, actual):
         """ เทียบ expected/actual แล้วบันทึกเข้า FA (แยกตาม page จริง) คืนจำนวน byte ที่ต่าง """
@@ -2468,7 +2649,8 @@ class FlashProgrammerGUI:
             self.notebook.select(self.tab_fa)
 
     def io_compare_segments(self, segs, name):
-        """ อ่านชิปกลับมาเทียบกับ segs ทีละ chunk บันทึก mismatch เข้า FA
+        """ เทียบ segs กับชิปทีละบล็อก 64KB ด้วย CRC32 (เร็ว)  ถ้า CRC ตรง = ข้าม
+            ถ้าไม่ตรง (หรือ firmware ไม่รองรับ CRC) -> อ่านเต็มเฉพาะบล็อกนั้นแล้วบันทึก mismatch เข้า FA
             คืน (state, err, mismatch_bytes)  state = ok | aborted | error """
         total = sum(len(d) for _, d in segs)
         done = 0
@@ -2480,13 +2662,30 @@ class FlashProgrammerGUI:
                 it = self.io_interrupted()
                 if it:
                     return it[0], it[1], mism
-                n = min(IO_READ_CHUNK, len(data) - pos)
-                blk = self.io_read_block(base + pos, n)
-                if blk is None:
-                    st, er = self.io_fail(f"read failed @ 0x{base + pos:06X}")
+                n = min(CRC_BLOCK, len(data) - pos)
+                a0 = base + pos
+                exp = bytes(data[pos:pos + n])
+                got = self.io_crc_remote(a0, n)
+                if not self.is_connected() or self.stop_requested:
+                    st, er = self.io_fail("stopped")
                     return st, er, mism
-                mism += self.io_record_mismatches(base + pos, bytes(data[pos:pos + n]), blk)
-                self.mark_tested(base + pos, n)
+
+                if got is not None and got == (zlib.crc32(exp) & 0xFFFFFFFF):
+                    self.mark_tested(a0, n)
+                else:
+                    sub = 0
+                    while sub < n:
+                        it = self.io_interrupted()
+                        if it:
+                            return it[0], it[1], mism
+                        m = min(IO_READ_CHUNK, n - sub)
+                        blk = self.io_read_block(a0 + sub, m)
+                        if blk is None:
+                            st, er = self.io_fail(f"read failed @ 0x{a0 + sub:06X}")
+                            return st, er, mism
+                        mism += self.io_record_mismatches(a0 + sub, exp[sub:sub + m], blk)
+                        self.mark_tested(a0 + sub, m)
+                        sub += m
                 pos += n
                 done += n
                 self.io_progress(name, done, total, t0)
@@ -2495,6 +2694,8 @@ class FlashProgrammerGUI:
     # ---- 1) PROGRAM  (.hex -> chip) ----------------------------------------
     def cmd_io_program(self):
         if not self.check_jedec_requirement():
+            return
+        if not self.need_caps("WRITE_BIN", "READ_BIN"):
             return
         path = self.ent_io_file.get().strip()
         segs = self.load_hex_file(path)
@@ -2537,50 +2738,46 @@ class FlashProgrammerGUI:
         self.clear_verified()
         self.io_begin()
         try:
+            t_erase = t_write = t_verify = 0.0
             # --- phase 1: ERASE ---
             if do_erase:
                 t0 = time.time()
-                for i, s in enumerate(sectors, 1):
-                    it = self.io_interrupted()
-                    if it:
-                        state, err = it
-                        break
-                    r = self.execute_cmd_with_progress(f"ERASE:0x{s * 4096:06X}", ["ERASE:OK"], show_progress=False)
-                    if not (r and r.startswith("ERASE:OK")):
-                        state, err = self.io_fail(f"erase failed @ sector {s}")
-                        break
-                    self.io_progress("ERASE", i, len(sectors), t0)
-
-            # --- phase 2: WRITE ---
-            if state == "ok":
-                t0 = time.time()
-                done = 0
-                for base, data in segs:
-                    pos = 0
-                    while pos < len(data):
+                if len(sectors) >= self.n_sectors:
+                    # ไฟล์ครอบคลุมทั้งชิป -> Chip Erase ครั้งเดียว แทน 512+ รอบ
+                    self.update_phase_status("[ ERASE CHIP... ]")
+                    r = self.execute_cmd_with_progress("ERASE_CHIP", ["ERASE_CHIP:OK"], show_progress=False)
+                    if r != "ERASE_CHIP:OK":
+                        state, err = self.io_fail("chip erase failed")
+                    erase_desc = "chip erase"
+                else:
+                    for i, s in enumerate(sectors, 1):
                         it = self.io_interrupted()
                         if it:
                             state, err = it
                             break
-                        n = min(IO_WRITE_CHUNK, len(data) - pos)
-                        chunk = bytes(data[pos:pos + n])
-                        # ถ้า Erase แล้ว chunk ที่เป็น 0xFF ล้วนไม่ต้องเขียน (เร็วขึ้น)
-                        if not (do_erase and chunk.count(0xFF) == n):
-                            r = self.execute_cmd_with_progress(
-                                f"WRITE_DATA:0x{base + pos:06X}:{chunk.hex().upper()}",
-                                ["WRITE_DATA:OK"], show_progress=False)
-                            if r != "WRITE_DATA:OK":
-                                state, err = self.io_fail(f"write failed @ 0x{base + pos:06X}")
-                                break
-                        pos += n
-                        done += n
-                        self.io_progress("WRITE", done, total, t0)
-                    if state != "ok":
-                        break
+                        r = self.execute_cmd_with_progress(f"ERASE:0x{s * 4096:06X}", ["ERASE:OK"], show_progress=False)
+                        if not (r and r.startswith("ERASE:OK")):
+                            state, err = self.io_fail(f"erase failed @ sector {s}")
+                            break
+                        self.io_progress("ERASE", i, len(sectors), t0)
+                    erase_desc = f"{len(sectors)} sectors"
+                t_erase = time.time() - t0
+                self.io_log(f"   ⏱ ERASE   {t_erase:7.1f}s  ({erase_desc})")
 
-            # --- phase 3: VERIFY ---
+            # --- phase 2: WRITE (binary + pipeline, ข้าม page 0xFF ถ้า Erase แล้ว) ---
+            if state == "ok":
+                t0 = time.time()
+                state, err, sent = self.io_write_segments(segs, do_erase, total)
+                t_write = time.time() - t0
+                self.io_log(f"   ⏱ WRITE   {t_write:7.1f}s  (ส่งจริง {sent:,} B จากไฟล์ {total:,} B | "
+                            f"{sent / max(t_write, 0.001) / 1024:.0f} KB/s)")
+
+            # --- phase 3: VERIFY (CRC32) ---
             if state == "ok" and do_verify:
+                t0 = time.time()
                 state, err, mism = self.io_compare_segments(segs, "VERIFY")
+                t_verify = time.time() - t0
+                self.io_log(f"   ⏱ VERIFY  {t_verify:7.1f}s")
         finally:
             self.io_end()
 
@@ -2607,6 +2804,8 @@ class FlashProgrammerGUI:
     # ---- 2) COMPARE  (.hex vs chip) ----------------------------------------
     def cmd_io_compare(self):
         if not self.check_jedec_requirement():
+            return
+        if not self.need_caps("READ_BIN"):
             return
         path = self.ent_io_file.get().strip()
         if not path:
@@ -2651,6 +2850,8 @@ class FlashProgrammerGUI:
     # ---- 3) EXPORT  (chip -> .hex) -----------------------------------------
     def cmd_io_export(self):
         if not self.check_jedec_requirement():
+            return
+        if not self.need_caps("READ_BIN"):
             return
         if not self.read_target_entries(self.ent_io_addr, self.ent_io_len):
             return
@@ -2777,7 +2978,7 @@ class FlashProgrammerGUI:
                 # ตั้ง DTR/RTS ก่อนเปิดพอร์ต เพื่อไม่ให้ ESP32 ถูก reset ตอนเปิด
                 self.ser = serial.Serial()
                 self.ser.port = port
-                self.ser.baudrate = 921600
+                self.ser.baudrate = BAUD_RATE
                 self.ser.timeout = 3
                 self.ser.dtr = False
                 self.ser.rts = False
@@ -3188,6 +3389,7 @@ class FlashProgrammerGUI:
             self.jedec_id_str = id_str
             self.apply_chip_size(CHIP_BY_CAP.get(int(id_str.split()[2], 16), DEFAULT_CHIP_SIZE))
             self.ops_log(f"[SYSTEM] ✅ Check JEDEC ID Validated: {id_str} ({dev_name})")
+            self.check_firmware_version()
         else:
             self.jedec_read_valid = False
             if self.is_connected():  # ถ้าหลุดการเชื่อมต่อ handle_disconnect แจ้งไปแล้ว
