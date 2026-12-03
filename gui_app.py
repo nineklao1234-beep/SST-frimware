@@ -9,16 +9,22 @@ from tkinter import ttk, messagebox, scrolledtext, filedialog
 import serial
 import serial.tools.list_ports
 
-# รองรับเฉพาะ SST26VF (firmware ใช้คำสั่ง Global Unlock 0x98 ซึ่งเป็นของ SST26 เท่านั้น)
+# รองรับ SST26VF (ใช้ Global Unlock 0x98 / 080A ใช้ WRSR) และ SST25PF040C (ใช้ WRSR, ไม่มี Config Register)
 # ตรวจรหัส capacity กับ datasheet อีกครั้ง (BF 26 40 ยึดตามที่ firmware ระบุ)
+# *** BF 25 8D ของ SST25PF040C ให้ยืนยันกับค่าที่อ่านได้จากชิปจริง/datasheet ***
+#     (SST25VF040B ใช้ ID เดียวกัน แต่ไม่รองรับ Page Program 256B — ห้ามใช้กับเครื่องมือนี้)
 JEDEC_DB = {
+    "BF 26 14": "Microchip SST26VF040A (512KB / 4Mbit)",
     "BF 26 18": "Microchip SST26VF080A (1MB / 8Mbit)",
     "BF 26 40": "Microchip SST26VF 8Mbit (1MB, cap 0x40)",
     "BF 26 41": "Microchip SST26VF016 (2MB / 16Mbit)",
     "BF 26 42": "Microchip SST26VF032 (4MB / 32Mbit)",
     "BF 26 43": "Microchip SST26VF064 (8MB / 64Mbit)",
+    "62 06 13": "Microchip SST25PF040C (512KB / 4Mbit)",
 }
-CHIP_BY_CAP = {0x18: 0x100000, 0x40: 0x100000, 0x41: 0x200000, 0x42: 0x400000, 0x43: 0x800000}
+CHIP_BY_CAP = {0x14: 0x80000, 0x18: 0x100000, 0x40: 0x100000, 0x41: 0x200000,
+               0x42: 0x400000, 0x43: 0x800000, 0x13: 0x80000}          # 0x8D -> 0x13
+MAX_SPI_MHZ_BY_ID = {"62 06 13": 20}
 DEFAULT_CHIP_SIZE = 0x200000
 SWEEP_CUSTOM_HEX = "A5"   # ต้องตรงกับ custom_vals[4] ใน firmware (runAllPatternSweep)
 
@@ -158,7 +164,7 @@ class IntelHexWriter:
 class FlashProgrammerGUI:
     def __init__(self, root):
         self.root = root
-        self.root.title("SST26VF Tester & Failure Analysis (FA) Programmer - ESP32")
+        self.root.title("SST25 / SST26 Tester & Failure Analysis (FA) Programmer - ESP32")
         self.root.geometry("1100x800")
         self.root.resizable(False, False)
 
@@ -173,6 +179,7 @@ class FlashProgrammerGUI:
         self.fw_caps = set()           # ความสามารถของ firmware (จากคำสั่ง VERSION)
         self.fw_version = "?"
         self.fa_unsaved = False        # มีผล FA ที่ยังไม่ได้ export หรือไม่
+        self.max_spi_mhz = None        # เพดานความเร็ว SPI ของชิปที่ตรวจพบ (None = ไม่จำกัด)
 
         # ขนาดชิปปัจจุบัน (ปรับตาม JEDEC ID ตอน Read ID)
         self.chip_size = DEFAULT_CHIP_SIZE
@@ -339,6 +346,11 @@ class FlashProgrammerGUI:
     # =========================================================================
     # CHIP SIZE HELPERS
     # =========================================================================
+    @staticmethod
+    def fmt_size(n):
+        """ แสดงขนาดชิปเป็น MB (>= 1MB) หรือ KB (เช่น 512KB ของ SST25PF040C) """
+        return f"{n // 0x100000}MB" if n >= 0x100000 else f"{n // 1024}KB"
+
     @property
     def n_sectors(self):
         return self.chip_size // 4096
@@ -349,7 +361,7 @@ class FlashProgrammerGUI:
 
     @property
     def chip_label(self):
-        return f"{self.chip_size // 0x100000}MB"
+        return self.fmt_size(self.chip_size)
 
     def apply_chip_size(self, size):
         """ ปรับทุกอย่างที่ผูกกับขนาดชิป (เรียกหลัง Read ID สำเร็จ) """
@@ -561,6 +573,7 @@ class FlashProgrammerGUI:
 
         # --- บังคับให้ Read ID + Unlock ใหม่ ---
         self.jedec_read_valid = False
+        self.max_spi_mhz = None
         self.update_lock_ui(False)
         self.lbl_jedec.config(text="JEDEC ID: -- -- --")
         self.lbl_device.config(text="Device: -- (รอยืนยันชิปใหม่: กด Read JEDEC ID)", foreground="#FF9500")
@@ -623,6 +636,7 @@ class FlashProgrammerGUI:
             self.update_progress(0)
             self.update_phase_status("[ State: IDLE ]")
             self.jedec_read_valid = False
+            self.max_spi_mhz = None
             self.fw_caps = set()
             self.update_lock_ui(False)
 
@@ -1439,7 +1453,7 @@ class FlashProgrammerGUI:
         ink, red, green, orange = "#222222", "#C0261C", "#1D8339", "#C25E00"
         lines = [
             (f"Device: {snap['device']}    JEDEC ID: {snap['jedec']}", ink),
-            (f"Chip size: {chip // 0x100000} MB    View: {mode_txt}    Exported: {fmt_t(snap['exported'])}", ink),
+            (f"Chip size: {self.fmt_size(chip)}    View: {mode_txt}    Exported: {fmt_t(snap['exported'])}", ink),
             (f"Last test: {fmt_t(snap['last_test'])}    Coverage: {coverage:.1f}% of cells tested", ink),
             (f"Failed pages: {len(failed):,} / {chip // 256:,}    Impacted sectors: {len(fail_sector_pages):,} / {chip // 4096:,}",
              red if failed else green),
@@ -1470,7 +1484,7 @@ class FlashProgrammerGUI:
         f_small = self._export_font(11)
         f_lab = self._export_font(10 if page_mode else 11)
 
-        d.text((pad, pad), f"SST26VF Flash Bitmap - {'Page' if page_mode else 'Sector'} view", fill="#111111", font=f_title)
+        d.text((pad, pad), f"Flash Bitmap - {'Page' if page_mode else 'Sector'} view", fill="#111111", font=f_title)
         y = pad + title_h
         for text, color in lines:
             d.text((pad, y), text, fill=color, font=f_text)
@@ -1527,7 +1541,7 @@ class FlashProgrammerGUI:
             d.text((10, gy0 + r * cell - (1 if page_mode else 0)), f"0x{r * cols * unit:06X}", fill="#444444", font=f_lab)
 
         # ---- Footer ----
-        foot = "Generated by SST26VF Tester & FA Programmer"
+        foot = "Generated by SST25 / SST26 Tester & FA Programmer"
         if page_mode:
             foot += "  |  gaps between column groups = sector boundaries (16 pages); row label = start address of the row"
         else:
@@ -1572,11 +1586,11 @@ class FlashProgrammerGUI:
             img, st = self.build_bitmap_image(snap)
             meta = PngImagePlugin.PngInfo()
             for k, v in (
-                ("Title", f"SST26VF Flash Bitmap ({mode_tag})"),
-                ("Software", "SST26VF Tester & FA Programmer"),
+                ("Title", f"Flash Bitmap ({mode_tag})"),
+                ("Software", "SST25 / SST26 Tester & FA Programmer"),
                 ("Device", snap["device"]),
                 ("JEDEC_ID", snap["jedec"]),
-                ("ChipSizeMB", snap["chip_size"] // 0x100000),
+                ("ChipSize", self.fmt_size(snap["chip_size"])),
                 ("View", mode_tag),
                 ("FailedPages", st["failed_pages"]),
                 ("ImpactedSectors", st["impacted_sectors"]),
@@ -2946,11 +2960,28 @@ class FlashProgrammerGUI:
         if ports:
             self.port_cb.current(0)
 
+    def clamp_freq_to_chip(self):
+        """ ถ้าชิปที่ตรวจพบมีเพดานความเร็ว SPI (เช่น SST25PF040C) และค่าที่เลือกเกิน -> ลดลงมาที่ค่าสูงสุดที่ไม่เกินเพดาน
+            คืน True ถ้ามีการปรับค่า """
+        if not self.max_spi_mhz:
+            return False
+        vals = [int(v.split()[0]) for v in self.freq_cb['values']]
+        idx = self.freq_cb.current()
+        if idx < 0 or vals[idx] <= self.max_spi_mhz:
+            return False
+        allowed = [i for i, v in enumerate(vals) if v <= self.max_spi_mhz]
+        if not allowed:
+            return False
+        self.freq_cb.current(allowed[-1])
+        self.ops_log(f"[SYSTEM] ⚠️ ชิปนี้รองรับ SPI สูงสุดประมาณ {self.max_spi_mhz} MHz — ปรับเป็น {vals[allowed[-1]]} MHz อัตโนมัติ")
+        return True
+
     def on_freq_changed(self, event=None):
         if self.is_connected():
             if self.busy or self.loop_running or self.job_running:
                 self.ops_log("[SYSTEM] ⚠️ Cannot change SPI frequency while an operation is running.")
                 return
+            self.clamp_freq_to_chip()
             freq_str = self.freq_cb.get().split(" ")[0]
             resp = self.send_raw_cmd(f"SET_FREQ:{freq_str}", "FREQ:")
             if resp and resp.startswith("FREQ:OK"):
@@ -3377,11 +3408,11 @@ class FlashProgrammerGUI:
             dev_name = JEDEC_DB.get(id_str)
             if dev_name is None:
                 self.jedec_read_valid = False
-                self.lbl_device.config(text="Device: Unknown / Unsupported (รองรับเฉพาะ SST26VF)", foreground="#FF3B30")
+                self.lbl_device.config(text="Device: Unknown / Unsupported (รองรับ SST26VF และ SST25PF040C)", foreground="#FF3B30")
                 if id_str in ("00 00 00", "FF FF FF"):
                     messagebox.showwarning("Warning", f"อ่านได้ค่า JEDEC ID ({id_str}) ซึ่งไม่ถูกต้อง กรุณาเช็กการเชื่อมต่อสาย IC!")
                 else:
-                    messagebox.showwarning("Warning", f"JEDEC ID {id_str} ไม่ใช่ SST26VF ที่เครื่องมือนี้รองรับ")
+                    messagebox.showwarning("Warning", f"JEDEC ID {id_str} ไม่ใช่ชิปที่เครื่องมือนี้รองรับ (SST26VF / SST25PF040C)")
                 return
             self.lbl_device.config(text=f"Device: {dev_name}", foreground="#444444")
             self.jedec_read_valid = True
@@ -3389,6 +3420,15 @@ class FlashProgrammerGUI:
             self.jedec_id_str = id_str
             self.apply_chip_size(CHIP_BY_CAP.get(int(id_str.split()[2], 16), DEFAULT_CHIP_SIZE))
             self.ops_log(f"[SYSTEM] ✅ Check JEDEC ID Validated: {id_str} ({dev_name})")
+
+            if id_str == "BF 25 8D":
+                self.ops_log("[NOTE] ⚠️ ID นี้ SST25VF040B ใช้ร่วมกัน (แต่ไม่รองรับ Page Program 256B) — ตรวจเบอร์ที่ตัวชิปให้เป็น SST25PF040C")
+
+            # ปรับเพดานความเร็ว SPI ตามรุ่น (ถ้ามี) แล้วส่งค่าใหม่ให้ firmware
+            self.max_spi_mhz = MAX_SPI_MHZ_BY_ID.get(id_str)
+            if self.max_spi_mhz:
+                self.on_freq_changed()
+
             self.check_firmware_version()
         else:
             self.jedec_read_valid = False
@@ -3416,7 +3456,10 @@ class FlashProgrammerGUI:
         if resp and resp.startswith("REGS:") and len(parts) >= 3:  # กัน IndexError
             stat_hex, cfg_hex = parts[1], parts[2]
             self.lbl_stat_reg.config(text=f"SR(0x05): 0x{stat_hex}")
-            self.lbl_cfg_reg.config(text=f"CR(0x35): 0x{cfg_hex}")
+            if cfg_hex.upper() == "NA":   # SST25 ไม่มี Config Register
+                self.lbl_cfg_reg.config(text="CR(0x35): n/a")
+            else:
+                self.lbl_cfg_reg.config(text=f"CR(0x35): 0x{cfg_hex}")
         else:
             if self.is_connected():
                 messagebox.showerror("Error", "Failed to read registers")

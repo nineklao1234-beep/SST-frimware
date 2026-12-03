@@ -2,7 +2,7 @@
 #include <SPI.h>
 
 // =========================================================================
-// HARDWARE PIN DEFINITIONS (ESP32 <-> SST26VF Family)
+// HARDWARE PIN DEFINITIONS (ESP32 <-> SST25 / SST26VF Family)
 // =========================================================================
 #define PIN_CS    5
 #define PIN_SCK   18
@@ -20,8 +20,12 @@ uint32_t flash_size_bytes = 0x200000; // Default: 2MB / 16Mbit
 #define BLOCK_BUF_SIZE    4096
 #define BAUD_RATE         921600   // ต้องตรงกับ BAUD_RATE ใน GUI (ถ้าจะใช้ 2000000 ให้แก้ทั้งสองฝั่ง)
 
-// SST26VF080A ไม่มี Global Unlock (0x98) / BPR -> ปลดล็อกด้วย WREN + WRSR(0x00)
+// SST26VF080A และ SST25PF040C ไม่มี Global Unlock (0x98) / BPR
+// -> ปลดล็อกด้วย WREN (หรือ EWSR) + WRSR(0x00)
 static bool g_bp_unlock_mode = false;
+
+// ชิปตระกูล SST25 (เช่น SST25PF040C): ไม่มี Config Register (0x35)
+static bool g_is_sst25 = false;
 
 // ความยาว BPR ของแต่ละรุ่น (ชุด ...B)  *** ต้องตรวจกับ datasheet รุ่นที่ใช้ ***
 // แก้ค่าได้ที่ฟังก์ชันนี้ที่เดียว
@@ -110,13 +114,14 @@ static bool checkStop() {
 }
 
 // =========================================================================
-// SST26VF SPI INSTRUCTION CODES
+// SST25 / SST26VF SPI INSTRUCTION CODES
 // =========================================================================
 #define CMD_READ_ID       0x9F
 #define CMD_READ_STATUS   0x05
 #define CMD_READ_CONFIG   0x35
 #define CMD_WRITE_STATUS  0x01
 #define CMD_WRITE_ENABLE  0x06
+#define CMD_EWSR          0x50   // Enable Write Status Register (SST25 รุ่นเก่าใช้แทน WREN ก่อน WRSR)
 #define CMD_GLOBAL_UNLOCK 0x98
 #define CMD_READ_BPR      0x72
 #define CMD_SECTOR_ERASE  0x20
@@ -223,31 +228,39 @@ bool unlockProtection() {
     return unlockProtectionBPR();
 }
 
-// ---- 080A: เคลียร์ BP0-BP3 ผ่าน WRSR แล้วยืนยันด้วยการอ่าน STATUS กลับ ----
-// *** ตรวจ datasheet 080A ว่า WRSR ต้องส่งกี่ไบต์ (1 หรือ 2) ***
+// ---- 080A / SST25PF040C: เคลียร์ BP bits ผ่าน WRSR แล้วยืนยันด้วยการอ่าน STATUS กลับ ----
+// ลองแบบ WREN + WRSR ก่อน ถ้าไม่ผ่านลอง EWSR(0x50) + WRSR (SST25 รุ่นเก่าใช้วิธีนี้)
+// *** ตรวจ datasheet ว่า WRSR ต้องส่งกี่ไบต์ (1 หรือ 2) ***
 bool unlockProtectionStatusReg() {
-    writeEnable();
-    if (!(readStatusRegister() & SR_WEL)) {
-        Serial.println("ERR:WEL_NOT_SET");
-        return false;
-    }
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt == 0) {
+            writeEnable();
+            if (!(readStatusRegister() & SR_WEL)) continue;   // WEL ไม่ติด -> ลองวิธี EWSR
+        } else {
+            SPI.beginTransaction(spiSettings);
+            digitalWrite(PIN_CS, LOW);
+            SPI.transfer(CMD_EWSR);
+            digitalWrite(PIN_CS, HIGH);
+            SPI.endTransaction();
+        }
 
-    SPI.beginTransaction(spiSettings);
-    digitalWrite(PIN_CS, LOW);
-    SPI.transfer(CMD_WRITE_STATUS);
-    SPI.transfer(0x00);
-    digitalWrite(PIN_CS, HIGH);
-    SPI.endTransaction();
-    if (!waitBusyWithProgress(100)) return false;
+        SPI.beginTransaction(spiSettings);
+        digitalWrite(PIN_CS, LOW);
+        SPI.transfer(CMD_WRITE_STATUS);
+        SPI.transfer(0x00);
+        digitalWrite(PIN_CS, HIGH);
+        SPI.endTransaction();
+        if (!waitBusyWithProgress(100)) return false;
+
+        if (!(readStatusRegister() & (SR_BP_ALL | SR_BPL))) {
+            Serial.println("UNLOCK:OK");
+            return true;
+        }
+    }
 
     uint8_t sr = readStatusRegister();
-    if (sr & (SR_BP_ALL | SR_BPL)) {
-        Serial.printf("ERR:UNLOCK_FAILED:SR=%02X\n", sr);
-        return false;
-    }
-
-    Serial.println("UNLOCK:OK");
-    return true;
+    Serial.printf("ERR:UNLOCK_FAILED:SR=%02X\n", sr);
+    return false;
 }
 
 // ---- ตระกูล ...B: Global Block-Protection Unlock + ยืนยันด้วยการอ่าน BPR ----
@@ -733,11 +746,15 @@ static void handleCommand(char *line) {
         SPI.endTransaction();
 
         g_bp_unlock_mode = false;
+        g_is_sst25 = false;
         if (mfg == 0xBF && type == 0x26) {
             switch (cap) {
+                case 0x14: flash_size_bytes = 0x80000;     // SST26VF040A (512KB)
+                g_bp_unlock_mode = true;        // ปลดล็อกด้วย WRSR (ต้องยืนยันกับ datasheet)
+                break;
                 case 0x18: flash_size_bytes = 0x100000;
-                           g_bp_unlock_mode = true;
-                           break;
+                g_bp_unlock_mode = true;
+                break;
                 case 0x40: flash_size_bytes = 0x100000; break;
                 case 0x41: flash_size_bytes = 0x200000; break;
                 case 0x42: flash_size_bytes = 0x400000; break;
@@ -745,13 +762,18 @@ static void handleCommand(char *line) {
                 default: break;
             }
             g_bpr_len = bprLenForCap(cap);
-        }
+        } else if (mfg == 0x62 && type == 0x06 && cap == 0x13) {
+    // SST25PF040C: 4 Mbit = 512 KB, ปลดล็อกด้วย WRSR, ไม่มี Config Register
+    flash_size_bytes = 0x80000;
+    g_bp_unlock_mode = true;
+    g_is_sst25 = true;
+    }
         Serial.printf("ID:%02X %02X %02X\n", mfg, type, cap);
 
     } else if (strcmp(cmd, "SET_CAPACITY") == 0) {
         if (!argsOk(f, nf, 2)) { Serial.println("CAPACITY:ERR"); return; }
         uint32_t cap_bytes = strtoul(f[1], NULL, 16);
-        if (cap_bytes >= 0x100000 && cap_bytes <= 0x800000) {
+        if (cap_bytes >= 0x80000 && cap_bytes <= 0x800000) {
             flash_size_bytes = cap_bytes;
             Serial.println("CAPACITY:OK");
         } else {
@@ -763,8 +785,12 @@ static void handleCommand(char *line) {
 
     } else if (strcmp(cmd, "READ_REGS") == 0) {
         uint8_t sr = readStatusRegister();
-        uint8_t cr = readConfigRegister();
-        Serial.printf("REGS:%02X:%02X\n", sr, cr);
+        if (g_is_sst25) {
+            Serial.printf("REGS:%02X:NA\n", sr);   // SST25 ไม่มี Config Register
+        } else {
+            uint8_t cr = readConfigRegister();
+            Serial.printf("REGS:%02X:%02X\n", sr, cr);
+        }
 
     } else if (strcmp(cmd, "SET_FREQ") == 0) {
         if (!argsOk(f, nf, 2)) { Serial.println("FREQ:ERR"); return; }
