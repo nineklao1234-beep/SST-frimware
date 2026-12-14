@@ -14,16 +14,20 @@ import serial.tools.list_ports
 # *** BF 25 8D ของ SST25PF040C ให้ยืนยันกับค่าที่อ่านได้จากชิปจริง/datasheet ***
 #     (SST25VF040B ใช้ ID เดียวกัน แต่ไม่รองรับ Page Program 256B — ห้ามใช้กับเครื่องมือนี้)
 JEDEC_DB = {
+    "BF 26 12": "Microchip SST26VF020A (256KB / 2Mbit)",
     "BF 26 14": "Microchip SST26VF040A (512KB / 4Mbit)",
     "BF 26 18": "Microchip SST26VF080A (1MB / 8Mbit)",
     "BF 26 40": "Microchip SST26VF 8Mbit (1MB, cap 0x40)",
     "BF 26 41": "Microchip SST26VF016 (2MB / 16Mbit)",
     "BF 26 42": "Microchip SST26VF032 (4MB / 32Mbit)",
     "BF 26 43": "Microchip SST26VF064 (8MB / 64Mbit)",
-    "62 06 13": "Microchip SST25PF040C (512KB / 4Mbit)",
+    "BF 25 4B": "Microchip SST25VF064C (8MB / 64Mbit)",
+    "BF 26 6E": "Microchip SST25PF040C (512KB / 4Mbit)",
 }
-CHIP_BY_CAP = {0x14: 0x80000, 0x18: 0x100000, 0x40: 0x100000, 0x41: 0x200000,
-               0x42: 0x400000, 0x43: 0x800000, 0x13: 0x80000}          # 0x8D -> 0x13
+CHIP_BY_CAP = {0x12: 0x40000, 0x14: 0x80000, 0x18: 0x100000, 0x40: 0x100000,
+               0x41: 0x200000, 0x42: 0x400000, 0x43: 0x800000, 0x4B: 0x800000,
+               0x6E: 0x80000}
+MAX_SPI_MHZ_BY_ID = {"BF 26 6E": 20, "BF 25 6E": 20, "BF 25 4B": 20}         # 0x8D -> 0x13
 MAX_SPI_MHZ_BY_ID = {"62 06 13": 20}
 DEFAULT_CHIP_SIZE = 0x200000
 SWEEP_CUSTOM_HEX = "A5"   # ต้องตรงกับ custom_vals[4] ใน firmware (runAllPatternSweep)

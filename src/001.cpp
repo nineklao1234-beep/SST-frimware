@@ -747,14 +747,22 @@ static void handleCommand(char *line) {
 
         g_bp_unlock_mode = false;
         g_is_sst25 = false;
-        if (mfg == 0xBF && type == 0x26) {
+        if (mfg == 0xBF && (type == 0x25 || type == 0x26) && cap == 0x6E) {
+            // SST25PF040C: 4 Mbit = 512 KB, ปลดล็อกด้วย WRSR, ไม่มี Config Register
+            flash_size_bytes = 0x80000;
+            g_bp_unlock_mode = true;
+            g_is_sst25 = true;
+        } else if (mfg == 0xBF && type == 0x26) {
             switch (cap) {
-                case 0x14: flash_size_bytes = 0x80000;     // SST26VF040A (512KB)
-                g_bp_unlock_mode = true;        // ปลดล็อกด้วย WRSR (ต้องยืนยันกับ datasheet)
-                break;
+                case 0x12: flash_size_bytes = 0x40000;
+                           g_bp_unlock_mode = true;
+                           break;
+                case 0x14: flash_size_bytes = 0x80000;
+                           g_bp_unlock_mode = true;
+                           break;
                 case 0x18: flash_size_bytes = 0x100000;
-                g_bp_unlock_mode = true;
-                break;
+                           g_bp_unlock_mode = true;
+                           break;
                 case 0x40: flash_size_bytes = 0x100000; break;
                 case 0x41: flash_size_bytes = 0x200000; break;
                 case 0x42: flash_size_bytes = 0x400000; break;
@@ -762,12 +770,12 @@ static void handleCommand(char *line) {
                 default: break;
             }
             g_bpr_len = bprLenForCap(cap);
-        } else if (mfg == 0x62 && type == 0x06 && cap == 0x13) {
-    // SST25PF040C: 4 Mbit = 512 KB, ปลดล็อกด้วย WRSR, ไม่มี Config Register
-    flash_size_bytes = 0x80000;
-    g_bp_unlock_mode = true;
-    g_is_sst25 = true;
-    }
+        } else if (mfg == 0xBF && type == 0x25 && cap == 0x4B) {
+            // SST25VF064C: 64 Mbit = 8 MB
+            flash_size_bytes = 0x800000;
+            g_bp_unlock_mode = true;
+            g_is_sst25 = true;
+        }
         Serial.printf("ID:%02X %02X %02X\n", mfg, type, cap);
 
     } else if (strcmp(cmd, "SET_CAPACITY") == 0) {
